@@ -1,2 +1,3 @@
-# ProjectG-Web
-ProjectG WebAssembly web deployment
+# Games
+
+[ProjectG](https://agent.enorof.com/Games/project-g/)
