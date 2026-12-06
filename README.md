@@ -1,3 +1,3 @@
 # Games
 
-[ProjectG](https://agent.enorof.com/Games/project-g/)
+[ProjectG](https://game.enorof.com/game/project-g/)

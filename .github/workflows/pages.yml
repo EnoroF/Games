@@ -23,12 +23,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir _site
+          mkdir -p _site/game
           cp index.html _site/
           for entry in */index.html; do
             game="${entry%/index.html}"
             [[ "$game" == "_site" ]] && continue
-            cp -a "$game" _site/
+            cp -a "$game" _site/game/
+            mkdir "_site/$game"
+            cp .github/pages/game-redirect.html "_site/$game/index.html"
           done
           find _site -type f -name '*.wasm.gz' -exec gunzip -- {} +
       - uses: actions/upload-pages-artifact@v3

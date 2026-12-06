@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Opening game</title>
+<script>
+  const target = new URL("../game/" + new URL(".", location.href).pathname.split("/").filter(Boolean).at(-1) + "/", location.href);
+  target.search = location.search;
+  target.hash = location.hash;
+  location.replace(target);
+</script>
+</html>
