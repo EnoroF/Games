@@ -27,7 +27,7 @@
      worker task that waits on another task cannot deadlock its queue; at most 4 more threads, inside the pthread pool);
      -NoLogThread: the log has no thread of its own (each thread is a Worker with its own memory, about 28 MB in Chrome),
      its buffered devices are flushed by the game thread -->
-<meta name="ue-args" content="-TaskGraphUseDynamicThreadCreation=1 -oversubscriptionratio=1.25 -NoLogThread">
+<meta name="ue-args" content="-TaskGraphUseDynamicThreadCreation=1 -oversubscriptionratio=1.25 -NoLogThread -WebRelay=vps-08d43054.vps.ovh.ca:8889">
 <!-- what a link's ?args= may pass: all, safe (a /Game/ map and the page's switches) or off; UAT writes all in Development,
      safe in Test and Shipping (setting QueryArgs) -->
 <meta name="ue-query-args" content="safe">
