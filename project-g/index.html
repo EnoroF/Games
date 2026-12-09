@@ -22,6 +22,7 @@
      (name, display mode, orientation, colours, icons, filled from the Install settings) and the icons, and adds the manifest
      link (rel manifest) and the home-screen icon iOS takes from the page (rel apple-touch-icon) after this tag -->
 <meta name="apple-mobile-web-app-title" content="ProjectG">
+<link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="app-icon.png">
 <!-- UE switches every load gets (wasm-loader.js puts them after ?args=). Threads: Chrome stops at about 76 Workers, so the
      task graph creates its workers on demand and oversubscribes by a quarter (at least one standby worker per queue, so a
      worker task that waits on another task cannot deadlock its queue; at most 4 more threads, inside the pthread pool);
