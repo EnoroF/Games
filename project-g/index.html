@@ -311,6 +311,25 @@ td:first-child{white-space:nowrap;color:var(--accent);width:1%}
   }
 }
 
+/* Blend the page into the solid iOS home-screen status bar without moving the canvas. */
+@supports (-webkit-touch-callout: none) {
+  @media (display-mode: standalone) and (orientation: portrait) and (pointer: coarse) {
+    #cover {
+      --cover-top: var(--cover-bottom);
+    }
+
+    body::after {
+      content: "";
+      position: fixed;
+      inset: 0 0 auto;
+      height: 12px;
+      z-index: 1;
+      pointer-events: none;
+      background: linear-gradient(var(--cover-bottom) 1px, transparent);
+    }
+  }
+}
+
 /* Center the loading title and progress as a single block. */
 #cover:not(.unsupported) #art:not(.shell) .title {
   top: 50%;
