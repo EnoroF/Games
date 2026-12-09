@@ -1,0 +1,19 @@
+{
+  "name": "ProjectG",
+  "short_name": "ProjectG",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#17191b",
+  "theme_color": "#17191b",
+  "icons": [
+    {
+      "src": "app-icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
