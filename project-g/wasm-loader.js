@@ -813,7 +813,7 @@ async function swKilled() {
     // wasm-play.js). No page fallback for the late chunks here: sw.js releases them 20 s after the boot containers
     onRuntimeInitialized: () => {
       mark('runtime');
-      if (!cached) ueSteps.set('download', 'done', projectGWireProgress.label);
+      if (!cached) ueSteps.set('download', 'done', projectGWireProgress.label);   // no worker, no byte counts
       ueSteps.set('engine', 'done', ueSteps.took('engine'));
       progress('Loading the level...', 0.8);
       siteStarted(/firefox/i.test(navigator.userAgent) ? 12 : 4);

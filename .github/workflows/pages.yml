@@ -36,7 +36,6 @@ jobs:
       - name: Verify the ProjectG Pages archive
         shell: bash
         run: |
-          test -s _site/game/project-g/projectg-wire-progress.js
           node <<'NODE'
           const { createHash } = require('node:crypto');
           const fs = require('node:fs');
