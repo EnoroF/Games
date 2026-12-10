@@ -670,7 +670,8 @@ async function swKilled() {
   const byUrl = new Map(needed.map(f => [new URL(f.url, location.href).href, f]));
   const loaded = new Map();
   let downloaded = false;
-  ueSteps.set('download', 'active', total ? megabytes(total) + ' MB' : '');
+  ueSteps.set('download', 'active', projectGWireProgress.label);
+  addEventListener('projectg-wire-progress', () => ueSteps.set('download', downloaded ? 'done' : 'active', projectGWireProgress.label));
   // The start-up download as counted here, for the pipeline hold (wasm-play.js pipelineHold): wire bytes in of the total, the
   // bytes that came over the network (not from this browser's cache) and when the last count arrived; none without the worker
   const boot = window.ueBootDownload = cached && total ? { total, bytes: 0, netBytes: 0, since: timings.sw || 0, at: 0 } : null;
@@ -703,8 +704,8 @@ async function swKilled() {
       if (boot) { boot.bytes = sum; if (!data.cached) boot.netBytes += Math.max(0, loaded.get(data.url) - before); boot.at = performance.now(); }
       if (!total || downloaded) return;
       downloaded = sum >= 0.999 * total;
-      progress(`Downloading ${megabytes(sum)} of ${megabytes(total)} MB` + (data.cached ? ' (from this browser)' : ''), 0.05 + 0.7 * sum / total, downloaded ? 'downloaded' : 'download');
-      ueSteps.set('download', downloaded ? 'done' : 'active', `${megabytes(sum)} of ${megabytes(total)} MB` + (data.cached ? ', from this browser' : ''));
+      progress(projectGWireProgress.label || (data.cached ? 'Loading from this browser...' : 'Downloading...'), 0.05 + 0.7 * sum / total, downloaded ? 'downloaded' : 'download');
+      ueSteps.set('download', downloaded ? 'done' : 'active', projectGWireProgress.label);
     });
   }
   progress(cached ? 'Downloading...' : 'Downloading the game...', 0.02, cached && total ? 'download' : undefined);
@@ -812,7 +813,7 @@ async function swKilled() {
     // wasm-play.js). No page fallback for the late chunks here: sw.js releases them 20 s after the boot containers
     onRuntimeInitialized: () => {
       mark('runtime');
-      if (!cached) ueSteps.set('download', 'done', total ? megabytes(total) + ' MB' : '');   // no worker, no byte counts
+      if (!cached) ueSteps.set('download', 'done', projectGWireProgress.label);
       ueSteps.set('engine', 'done', ueSteps.took('engine'));
       progress('Loading the level...', 0.8);
       siteStarted(/firefox/i.test(navigator.userAgent) ? 12 : 4);

@@ -1256,7 +1256,8 @@ function readyNow() {
   coverTo('ready');
   if (siteTimer) clearInterval(siteTimer);
   ueSteps.set('site', 'done', ueSteps.took('site'));
-  ueSteps.finish('download');
+  ueSteps.set('download', 'done', projectGWireProgress.label);
+  projectGWireProgress.stop();
   $('progress-text').textContent = T(startOnClick ? 'Ready: click to play' : 'Ready');
   if (cover.setAttribute) cover.setAttribute('aria-busy', 'false');
   progressBar(1);
