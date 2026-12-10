@@ -33,6 +33,39 @@ jobs:
             cp .github/pages/game-redirect.html "_site/$game/index.html"
           done
           find _site -type f -name '*.wasm.gz' -exec gunzip -- {} +
+      - name: Restore ProjectG Wasm for the Pages runtime
+        shell: bash
+        run: |
+          node <<'NODE'
+          const { createHash } = require('node:crypto');
+          const fs = require('node:fs');
+          const { pipeline } = require('node:stream/promises');
+          const { createBrotliDecompress } = require('node:zlib');
+
+          async function restoreWasm() {
+            const game = '_site/game/project-g';
+            const moduleUrl = 'Client/Binaries/Wasm/ClientOnline-Wasm-Shipping.wasm';
+            const wasm = `${game}/${moduleUrl}`;
+            await pipeline(fs.createReadStream(`${wasm}.br`), createBrotliDecompress(), fs.createWriteStream(wasm, { flags: 'wx' }));
+
+            // Pages negotiates the encoding of standard resource URLs itself.
+            const cachePath = `${game}/wasm-cache.json`;
+            const cache = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+            const entry = cache.find(file => file.url === moduleUrl);
+            const hash = createHash('sha1');
+            await pipeline(fs.createReadStream(wasm), hash);
+            if (!entry || entry.size !== fs.statSync(wasm).size || entry.sha1 !== hash.digest('hex')) {
+              throw new Error(`Restored Wasm does not match ${cachePath}`);
+            }
+            for (const file of cache) file.br = 0;
+            fs.writeFileSync(cachePath, JSON.stringify(cache));
+          }
+
+          restoreWasm().catch(error => {
+            console.error(error);
+            process.exitCode = 1;
+          });
+          NODE
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
