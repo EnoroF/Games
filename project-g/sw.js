@@ -5,7 +5,40 @@
 // wasm-cache.json (UAT, WasmPlatform.Automation.cs) lists the files: {url, size, sha1, br}.
 // one cache per page scope (two games on one origin no longer prune each other's files); v1 was one name for
 // the whole origin and is removed when this worker activates
-importScripts("projectg-pages.js?v=50d7f145aae7e2d1");
+(() => {
+  const worker = typeof document === 'undefined';
+  const root = new URL('./', worker ? self.registration.scope : location.href).href;
+  let bytes = 0;
+
+  // Count completed encoded bodies from this site, excluding cached and synthetic responses.
+  function addBytes(count) {
+    if (document.body?.dataset.ready) return;
+    bytes += count;
+    dispatchEvent(new Event('projectg-wire-progress'));
+  }
+
+  if (!worker) {
+    navigator.serviceWorker?.addEventListener('message', ({ data }) => {
+      if (data?.type === 'projectg-wire-bytes') addBytes(data.bytes);
+    });
+    globalThis.projectGWireProgress = {
+      get bytes() { return bytes; },
+      get label() { return bytes ? `${(bytes / 1e6).toFixed(1)} MB downloaded` : ''; },
+    };
+  }
+
+  new PerformanceObserver(list => {
+    let count = 0;
+    for (const entry of list.getEntries()) {
+      if (!entry.workerStart && entry.transferSize && entry.name.startsWith(root)) count += entry.encodedBodySize;
+    }
+    if (!count) return;
+    if (!worker) { addBytes(count); return; }
+    void self.clients.matchAll({ type: 'window' }).then(clients => {
+      for (const client of clients) client.postMessage({ type: 'projectg-wire-bytes', bytes: count });
+    });
+  }).observe({ type: 'resource', buffered: true });
+})();
 const SW_VERSION = 2;
 const CACHE = 'ue-data-v2:' + new URL(self.registration.scope).pathname;
 const OLD_CACHES = ['ue-data-v1'];
@@ -394,7 +427,7 @@ const storedAtStart = new Map();   // page -> its prefetch found its module in C
 const httpCopied = new Set();    // url?v=sha1 of modules this worker has dealt with (copied, found, refused), or whose copy is under way
 const httpLoaded = new Map();    // url?v=sha1 -> wire bytes of modules whose whole body this worker's own load read through the HTTP cache
 // the game's module, whole and unsplit (a file in parts or staged pieces has no single HTTP cache entry to compile from)
-const viaHttpCache = () => false;
+const viaHttpCache = (url, entry) => isWasm(url) && !entry.parts && !entry.body;
 const HTTP_COPY = INTERNAL + 'http-copy';
 async function readHttpCopy() {
   try {

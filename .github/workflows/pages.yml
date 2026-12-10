@@ -33,24 +33,18 @@ jobs:
             cp .github/pages/game-redirect.html "_site/$game/index.html"
           done
           find _site -type f -name '*.wasm.gz' -exec gunzip -- {} +
-      - name: Restore ProjectG Wasm for the Pages runtime
+      - name: Verify the ProjectG Pages archive
         shell: bash
         run: |
-          test -s _site/game/project-g/projectg-pages.js
-          test -s _site/game/project-g/projectg-brotli-decoder.wasm
           node <<'NODE'
           const { createHash } = require('node:crypto');
           const fs = require('node:fs');
           const { pipeline } = require('node:stream/promises');
-          const { createBrotliDecompress } = require('node:zlib');
 
-          async function restoreWasm() {
+          async function verifyWasm() {
             const game = '_site/game/project-g';
             const moduleUrl = 'Client/Binaries/Wasm/ClientOnline-Wasm-Shipping.wasm';
             const wasm = `${game}/${moduleUrl}`;
-            await pipeline(fs.createReadStream(`${wasm}.br`), createBrotliDecompress(), fs.createWriteStream(wasm, { flags: 'wx' }));
-
-            // Keep the explicitly requested .wasm.br size. Pages negotiates all standard URLs.
             const cachePath = `${game}/wasm-cache.json`;
             const cache = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
             const entry = cache.find(file => file.url === moduleUrl);
@@ -59,14 +53,12 @@ jobs:
             if (!entry || entry.size !== fs.statSync(wasm).size || entry.sha1 !== hash.digest('hex')) {
               throw new Error(`Restored Wasm does not match ${cachePath}`);
             }
-            if (entry.br !== fs.statSync(`${wasm}.br`).size) throw new Error(`Brotli sidecar size does not match ${cachePath}`);
-            for (const file of cache) {
-              if (file !== entry) file.br = 0;
+            if (cache.some(file => file.br)) {
+              throw new Error(`Expected no Brotli sidecars in ${cachePath}`);
             }
-            fs.writeFileSync(cachePath, JSON.stringify(cache));
           }
 
-          restoreWasm().catch(error => {
+          verifyWasm().catch(error => {
             console.error(error);
             process.exitCode = 1;
           });

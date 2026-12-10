@@ -423,8 +423,43 @@ for (const level of ['log', 'warn', 'error']) {
 <script src="wasm-compat.js"></script>
 <script src="wasm-prewarm.js"></script>
 <script src="wasm-play.js"></script>
-<script src="projectg-pages.js?v=50d7f145aae7e2d1"></script>
-<script src="wasm-loader.js?v=50d7f145aae7e2d1"></script>
+<script>
+(() => {
+  const worker = typeof document === 'undefined';
+  const root = new URL('./', worker ? self.registration.scope : location.href).href;
+  let bytes = 0;
+
+  // Count completed encoded bodies from this site, excluding cached and synthetic responses.
+  function addBytes(count) {
+    if (document.body?.dataset.ready) return;
+    bytes += count;
+    dispatchEvent(new Event('projectg-wire-progress'));
+  }
+
+  if (!worker) {
+    navigator.serviceWorker?.addEventListener('message', ({ data }) => {
+      if (data?.type === 'projectg-wire-bytes') addBytes(data.bytes);
+    });
+    globalThis.projectGWireProgress = {
+      get bytes() { return bytes; },
+      get label() { return bytes ? `${(bytes / 1e6).toFixed(1)} MB downloaded` : ''; },
+    };
+  }
+
+  new PerformanceObserver(list => {
+    let count = 0;
+    for (const entry of list.getEntries()) {
+      if (!entry.workerStart && entry.transferSize && entry.name.startsWith(root)) count += entry.encodedBodySize;
+    }
+    if (!count) return;
+    if (!worker) { addBytes(count); return; }
+    void self.clients.matchAll({ type: 'window' }).then(clients => {
+      for (const client of clients) client.postMessage({ type: 'projectg-wire-bytes', bytes: count });
+    });
+  }).observe({ type: 'resource', buffered: true });
+})();
+</script>
+<script src="wasm-loader.js?v=d933c1b9468bca59"></script>
 <script>
 // The page's default hooks: pointer lock for mouse look, taken on a click in the canvas (and within the cover's click in
 // ue-start=click). A game that installs its own Module.ueWebPage ({lock(), wanted}) keeps it.
