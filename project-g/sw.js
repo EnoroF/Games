@@ -5,6 +5,7 @@
 // wasm-cache.json (UAT, WasmPlatform.Automation.cs) lists the files: {url, size, sha1, br}.
 // one cache per page scope (two games on one origin no longer prune each other's files); v1 was one name for
 // the whole origin and is removed when this worker activates
+importScripts("projectg-pages.js?v=50d7f145aae7e2d1");
 const SW_VERSION = 2;
 const CACHE = 'ue-data-v2:' + new URL(self.registration.scope).pathname;
 const OLD_CACHES = ['ue-data-v1'];
@@ -393,7 +394,7 @@ const storedAtStart = new Map();   // page -> its prefetch found its module in C
 const httpCopied = new Set();    // url?v=sha1 of modules this worker has dealt with (copied, found, refused), or whose copy is under way
 const httpLoaded = new Map();    // url?v=sha1 -> wire bytes of modules whose whole body this worker's own load read through the HTTP cache
 // the game's module, whole and unsplit (a file in parts or staged pieces has no single HTTP cache entry to compile from)
-const viaHttpCache = (url, entry) => isWasm(url) && !entry.parts && !entry.body;
+const viaHttpCache = () => false;
 const HTTP_COPY = INTERNAL + 'http-copy';
 async function readHttpCopy() {
   try {

@@ -36,6 +36,8 @@ jobs:
       - name: Restore ProjectG Wasm for the Pages runtime
         shell: bash
         run: |
+          test -s _site/game/project-g/projectg-pages.js
+          test -s _site/game/project-g/projectg-brotli-decoder.wasm
           node <<'NODE'
           const { createHash } = require('node:crypto');
           const fs = require('node:fs');
@@ -48,7 +50,7 @@ jobs:
             const wasm = `${game}/${moduleUrl}`;
             await pipeline(fs.createReadStream(`${wasm}.br`), createBrotliDecompress(), fs.createWriteStream(wasm, { flags: 'wx' }));
 
-            // Pages negotiates the encoding of standard resource URLs itself.
+            // Keep the explicitly requested .wasm.br size. Pages negotiates all standard URLs.
             const cachePath = `${game}/wasm-cache.json`;
             const cache = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
             const entry = cache.find(file => file.url === moduleUrl);
@@ -57,7 +59,10 @@ jobs:
             if (!entry || entry.size !== fs.statSync(wasm).size || entry.sha1 !== hash.digest('hex')) {
               throw new Error(`Restored Wasm does not match ${cachePath}`);
             }
-            for (const file of cache) file.br = 0;
+            if (entry.br !== fs.statSync(`${wasm}.br`).size) throw new Error(`Brotli sidecar size does not match ${cachePath}`);
+            for (const file of cache) {
+              if (file !== entry) file.br = 0;
+            }
             fs.writeFileSync(cachePath, JSON.stringify(cache));
           }
 
