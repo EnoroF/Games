@@ -10,7 +10,8 @@
 // (an event sent from the game thread can run ahead of the frame that shows the level); one that prints nothing lifts it on the
 // event.
 
-const harness = query.get('harness') === '1';
+// (?harness=1 counts only on a Development page or a harness run: index.html ueHarnessRun)
+const harness = ueHarnessRun;
 const cover = $('cover');
 const hint = $('hint');
 const startOnClick = pageMeta('ue-start', 'auto') === 'click' && !harness;
@@ -44,6 +45,8 @@ window.ueWorkers = ueWorkers;
 const coverStates = ['loading', 'engine', 'level', 'ready', 'click', 'lifted'];
 let coverState = 'loading';
 let engineRan = false;   // the cover got past 'loading' (failed aside): the engine started, so it wrote a log, in OPFS or in memory
+let stoppedAt = 0;       // Date.now() when the engine exited (gameEnded) or stopGame ended its Workers, the earlier (0: running)
+const markEngineDone = () => { if (!stoppedAt) stoppedAt = Date.now(); };
 function coverTo(state) {
   if (coverState === 'failed' || coverState === 'ended') return;
   const terminal = state === 'failed' || state === 'ended';
@@ -114,6 +117,9 @@ const accelerationTitles = {
   none: "%s can't use the GPU in this browser",
   unknown: "%s can't use the GPU in this browser",
 };
+// No adapter after a lost device in this tab (UE-415108: Chrome blocks a site's WebGPU after repeated GPU failures): the
+// headline says the browser stopped giving the page its GPU, whatever the WebGL probe saw
+const blockedTitle = 'The browser stopped giving %s a GPU';
 function showUnsupported(stop) {
   cover.classList.add('unsupported');
   const title = $('cover-title');
@@ -124,8 +130,11 @@ function showUnsupported(stop) {
   // (on iOS the fix is the device or its system, never another browser)
   const kind = stop === 'browser' && who.os === 'iOS' ? 'device' : stop;
   const seen = kind === 'gpu' && window.ueCompat && window.ueCompat.noAdapter ? window.ueCompat.noAdapter() : null;
-  $('error-title').textContent = T((seen && accelerationTitles[seen.rendering]) || unsupportedTitles[kind]).replace('%s', game);
+  $('error-title').textContent = T((seen && seen.lost ? blockedTitle : seen && accelerationTitles[seen.rendering]) || unsupportedTitles[kind]).replace('%s', game);
   console.log('PAGE UNSUPPORTED ' + kind + ' ' + (who.name || '?') + ' ' + (who.version || '') + ' ' + (who.os || ''));
+  // every card that says the game cannot run in this browser, on this GPU or on this device offers the project's native build
+  // (UE-416441); the site's and the file's stops are the host's to fix, not the player's
+  if (kind === 'browser' || kind === 'gpu' || kind === 'device') nativeBuildLink();
   const policy = (window.ueCompat && window.ueCompat.policy) || {};
   if (who.name === 'Chrome' || who.os === 'iOS' || policy.browserAdvice || stop === 'site' || stop === 'file') return;
   const copy = $('error-copy');
@@ -134,6 +143,43 @@ function showUnsupported(stop) {
     try { await navigator.clipboard.writeText(link); copy.textContent = T('Copied: paste it into Chrome'); } catch (e) { copy.textContent = link; }
   });
   $('error-fix').hidden = false;
+}
+// The native build's link on a can't-run card (setting NativeBuildUrl, <meta name="ue-native-build" content="<url>">,
+// UE-416441): a real link under the card's text, only for an absolute http or https URL (anything else, javascript: or a
+// relative path included, adds nothing, as an empty setting does: the card's text stays as it is). It opens in a new tab
+// (rel noopener, as the card's Get Chrome link, and noreferrer): a page inside a portal's frame would otherwise load the store or download page
+// in that frame, which such pages refuse to be shown in, and the card keeps its reason and its log download. Built here rather
+// than in index.html, so a project's own template without it gets it too; its text goes through the page strings (T)
+function nativeBuildUrl() {
+  const value = String(pageMeta('ue-native-build') || '').trim();
+  // (an unfilled template placeholder, %NAME%, is no URL; a percent-escape such as %20 is part of a valid one)
+  if (!value || /%(?![0-9A-Fa-f]{2})/.test(value)) return '';
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : '';
+  } catch (e) { return ''; }
+}
+function nativeBuildLink() {
+  const href = nativeBuildUrl();
+  const text = $('error-text');
+  if (!href || !text || $('error-native')) return;
+  const row = document.createElement('div');
+  row.className = 'row';
+  row.id = 'error-native';
+  const a = document.createElement('a');
+  a.id = 'error-native-link';
+  a.className = 'button primary';
+  a.href = href;
+  a.target = '_blank';
+  // noreferrer: the game page's address (and any query it carries) is not sent to the download or store page
+  a.rel = 'noopener noreferrer';
+  a.referrerPolicy = 'no-referrer';
+  a.textContent = T('Get the downloadable version');
+  row.appendChild(a);
+  text.after(row);
+  let origin = '';
+  try { origin = new URL(href).origin; } catch (e) { /* checked above */ }
+  console.log('PAGE NATIVE_BUILD link ' + origin);
 }
 function fail(message, stop) {
   if (failed || recovering) return;
@@ -164,8 +210,13 @@ function fail(message, stop) {
   failQuiet(lead ? lead.text + '\n\n' + message : message);
   cardLead = lead && lead.file ? lead.text : '';
   gameStopped = !unsupportedTitles[stop];
-  // a page opened from disk is no crash to report
-  if (stop === 'file') return;
+  // a page opened from disk is no crash to report, and neither is a compatibility refusal (this browser, GPU, device or site:
+  // UE-416442): the page found the game cannot run here, nothing of the game failed, so no report is built or sent and the
+  // card offers none (the report button stays hidden). Real crashes, page script errors, ensures and out-of-memory stops report
+  if (unsupportedTitles[stop]) {
+    if (stop !== 'file') console.log('PAGE CRASH_REPORT not sent: compatibility stop (' + stop + ')');
+    return;
+  }
   // wasm traps, Emscripten aborts and script errors are the commonest crash: they reach the report too
   crashReport(/\b(Aborted|abort|RuntimeError|unreachable|trap)\b/i.test(String(message)) ? 'abort' : 'page', String(message));
 }
@@ -191,6 +242,9 @@ function stopGame() {
   ueWorkers.stopped = true;
   const workers = ueWorkers.alive;
   for (const worker of [...ueWorkers.live]) { try { worker.terminate(); } catch (e) { /* already gone */ } }
+  // (the log download's bound: this load's engine writes nothing after its Workers end, and they let go of its log file, which a
+  // tab opened later may then take and write; an exit that came first keeps its earlier time)
+  markEngineDone();
   const context = audioContext();
   const audio = context ? context.state : 'none';
   if (context && context.state !== 'closed') context.close().catch(() => {});
@@ -201,6 +255,10 @@ function stopGame() {
 const errorCards = {
   'device-lost': 'The graphics device stopped (the GPU driver reset or the browser took the GPU back). Reload the page to play on.',
   'out-of-memory': 'The game ran out of memory in this tab. Close other tabs or programs and reload; a computer with more memory helps.',
+  // the same stop on an iPhone or iPad (the ios profile, wasm-profile.js, whichever browser: every iOS browser is WebKit), where
+  // the browser gives each tab a share of the device's memory: other tabs and a browser that has run long hold some of it
+  // (UE-413253: the start's memory refused at every size)
+  'out-of-memory-ios': 'This iPhone or iPad could not give the game enough memory. Close the browser\'s other tabs, then close the browser (swipe it away in the app switcher), open it again and reload the game.',
   'abort': 'The game stopped with an error.',
   // UE-411928: the download's connection went away (the card said only "The game could not start: TypeError: Failed to fetch").
   // The data cache keeps what arrived and loads the rest on the next load (sw.js retryBroken, RESUME)
@@ -216,9 +274,33 @@ const errorTitles = {
 function networkLost(message) {
   return /\bTypeError: (?:Failed to fetch|NetworkError when attempting to fetch resource|Load failed|network error|Error in input stream)/i.test(message);
 }
+// This tab's lost graphics devices, for a later start's no-adapter card (wasm-compat.js deviceLostInTab, UE-415108): Chrome
+// blocks a site's WebGPU after repeated GPU failures, and the next start in this tab (the automatic reload of
+// <meta name="ue-device-lost" content="reload">, or the player's) then gets no adapter. sessionStorage { count, at }, one count
+// per page load (the RHI's hook and its fatal line are one loss); storage off: nothing kept, the card stays the settings one
+const deviceLostKey = 'ue.' + (pageMeta('ue-project') || 'game') + '.deviceLost';
+let deviceLossNoted = false;
+function noteDeviceLost() {
+  if (deviceLossNoted) return;
+  deviceLossNoted = true;
+  // (counted on from an earlier load only when this load is a reload of this tab, as wasm-compat.js reads it: a tab opened from
+  // another starts with a copy of its sessionStorage; an unreadable record counts as none and is replaced)
+  const navigation = (() => {
+    try { const entry = typeof performance.getEntriesByType === 'function' ? performance.getEntriesByType('navigation')[0] : null; return entry && entry.type ? entry.type : ''; } catch (e) { return ''; }
+  })();
+  let before = {};
+  if (navigation === 'reload') {
+    try { before = JSON.parse(sessionStorage.getItem(deviceLostKey) || 'null') || {}; } catch (e) { before = {}; }
+  }
+  try {
+    sessionStorage.setItem(deviceLostKey, JSON.stringify({ count: (Number(before.count) || 0) + 1, at: Date.now() }));
+  } catch (e) { /* storage off */ }
+}
 function failKind(kind, detail) {
+  if (kind === 'device-lost') noteDeviceLost();
   if (failed || recovering) return;
-  const text = T(errorCards[kind] || errorCards.abort);
+  const ios = kind === 'out-of-memory' && !!window.ueProfile && window.ueProfile.name === 'ios';
+  const text = T(errorCards[ios ? 'out-of-memory-ios' : kind] || errorCards.abort);
   if (errorTitles[kind]) $('error-title').textContent = T(errorTitles[kind]);
   const lead = stopLead(kind, String(detail || ''));
   console.log('UE_RUN ERROR ' + JSON.stringify({ kind, message: String(detail || ''), ...(lead && lead.file ? { file: lead.file } : {}) }));
@@ -297,29 +379,202 @@ function stopLead(kind, message) {
 // ue-crash-format: "json" (the default: one JSON POST of WasmCrashInfo.json's fields and the crash context) or "crc"
 // (CrashReportClient's Data Router upload, a zlib-compressed CR1 container of CrashContext.runtime-xml and WasmCrashInfo.json,
 // which the engine's crash pipeline accepts). One crash report per page load. ue-crash-ensures "1" (bCrashReportEnsures, with
-// consent "always" only): each of the engine's first four distinct ensures is a non-fatal report too. ue-crash-log is not read:
-// a report never carries the game's log, the engine lines or the context's game data.
+// consent "always" only): each of the engine's first four distinct ensures is a non-fatal report too. ue-crash-log is not read.
+// ue-crash-detail (setting CrashReportDetail) says what a report holds, with CrashReportClient's meaning of each:
+// - "minimal" (the setting's default and the template's, also a page without the meta): the allowlisted report below, no ID of
+//   the player or the browser, no command line, log, game data or free text;
+// - "standard": what CrashReportClient sends from a desktop game (standardContext): the context, its IDs (MachineId, LoginId,
+//   EpicAccountId) only when the player ticked "Allow us to contact you" in the send dialog, and the game's log ([CrashReportClient] bSendLogFile,
+//   ue-crash-send-log; crashLogFile).
+// Either way the send dialog alone adds the player's comment (UserDescription) and bAllowToBeContacted (withPlayer).
 // The crash context: the engine writes it before it aborts (a check() or fatal error, an out-of-memory; on any thread) into a
 // block of its memory the page reads after the module stopped (Module.ueCrash, WasmPlatformCrashContext.cpp). A crash that never
 // reaches C++ (a wasm trap, an Emscripten abort, a script error) gets the engine's session template (the same XML with the
 // message and the call stack left open) filled from the JavaScript stack, or a minimal context when the engine never ran.
-// What leaves is rebuilt from a list of fields (reportContext, crashJson): the report's ids and type, the build, the error's
-// location, the call stacks, the memory figures, the web graphics tier and the browser's name; every other field of the
-// context (the ids the engine keeps for this browser and the account, the user name, the command line, folders, the activity
+// What leaves under "minimal" is rebuilt from a list of fields (reportContext, crashJson): the report's ids and type, the build, the error's
+// location, the call stacks, the memory figures, the web graphics tier, the browser's name and the switches the page chose for
+// this device (reportCommandLine); every other field of the context (the ids the engine keeps for this browser and the
+// account, the user name, the rest of the command line, folders, the activity
 // hint, engine and game data, the CPU and the GPU's name) and every free text (an error's message, a script's text) is left out
+// The crash report's CommandLine: only the switches on this list, each with the value the page writes (the engine's arguments,
+// window.Module.arguments, filtered; the engine's own value, "[command line removed]", is not read). They are the page's
+// decisions for this device: threading and sound (wasm-compat.js threading), the canvas size, the graphics tier and its
+// texture set, the GPU check's quality, screen percentage and workers, the frame rate cap and the language. Every other
+// argument is left out whatever its source (the link's ?args=, the staged command line, a page script), so a new switch that
+// carries a credential or a token of the page's address never reaches a report; a switch is reported only once it is added
+// here. null: a switch without a value
+const reportSwitches = new Map(Object.entries({
+  nothreading: null, nosound: null, WebAudioThread: null, NoWebAudioThread: null, WebGPUASTC: null,
+  WebGPUSM5: null, WebGPUNoSM5: null, WebGPUMobileDeferred: null, WebGPUNoMobileDeferred: null, windowed: null, ForceRes: null,
+  resx: /^\d{1,5}$/, resy: /^\d{1,5}$/, WebFrameRateLimit: /^\d{1,3}$/, WebWorkerThreads: /^\d{1,3}$/, WebScreenPercentage: /^\d{2,3}$/,
+  WebQualityPreset: /^(?:Low|Medium|High|Epic|Cinematic)$/i,
+  // (a language, its script and its region only: no private-use or extension subtags, which can hold any text)
+  WebBrowserLang: /^[a-z]{2,3}(?:-[a-z]{4})?(?:-(?:[a-z]{2}|\d{3}))?$/i, culture: /^[a-z]{2,3}(?:-[a-z]{4})?(?:-(?:[a-z]{2}|\d{3}))?$/i,
+}).map(([key, value]) => [key.toLowerCase(), value]));
+function reportSwitch(arg) {
+  // (a key may hold digits, as -WebGPUSM5 does, and a tier switch may be written with '/', as the engine also reads it)
+  const m = /^[-/]([A-Za-z][A-Za-z0-9]*)(?:=(.*))?$/s.exec(String(arg));
+  if (!m || !reportSwitches.has(m[1].toLowerCase())) return false;
+  const value = reportSwitches.get(m[1].toLowerCase());
+  return value === null ? m[2] === undefined : m[2] !== undefined && value.test(m[2]);
+}
+function reportCommandLine() {
+  let all = [];
+  const kept = [];
+  // (each argument converted to text once, and the text checked is the text sent; an argument that cannot be read leaves the
+  // field out)
+  try {
+    all = window.Module && Array.isArray(window.Module.arguments) ? window.Module.arguments : [];
+    for (const arg of all) { const text = String(arg); if (reportSwitch(text)) kept.push(text); }
+  } catch (e) { return null; }
+  return kept.length ? kept.join(' ') : null;
+}
 const engineLines = [];
-// The engine lines (for wasm-debug.js) and the page's lines in the log download: the command line, queries, key=value secrets
-// and long token-like runs masked (a CrashGUID, which names a report on the receiving side, is kept)
+// The page's one line mask (redactLine), for every line the page writes out of what the engine or the page printed: the stop
+// card's fatal line, the engine lines (wasm-debug.js), each line of "Download the log" (its first line, the card's message, the
+// game's log and the page's log) and the error report's ErrorMessage (reportError). It fails closed:
+// - a line that holds the command line (the engine's 'LogInit: Command Line:', the CSV profiler's 'commandline="..."' metadata,
+//   UE_RUN CONFIG, staged_cmdline) is dropped whole: it holds ?args= and the tokens a portal adds;
+// - a URL's credentials (scheme://user:pw@), URL queries and fragments with a value, a JWT (by its "eyJ" header and three
+//   parts), a cookie (Cookie:, Set-Cookie:, cookie=, to the end of the line), and key=value secrets are masked (auth*, token,
+//   *_token, password, passphrase, pw, secret, *_secret, key,
+//   *_key, code, ticket, sig, signature, session*, epicapp*, exchangecode), the key bare or quoted, the value bare or in double
+//   or single quotes;
+// - a run of 32 or more of [A-Za-z0-9+/_-] (a token: base64 with or without '/', base64url, hex, a JWT's parts) is masked,
+//   except a path (pathRun) and a CrashGUID (UECC-..., which names a report on the receiving side):
+//   . the engine's own source file field of a check, ensure or fatal line, "[File:<path>]" (that spelling, up to the first ']'),
+//     when the whole field is a source path (FILE_FIELD_PATH: a start the engine's __FILE__ has, ./, ../, .\, a drive, the
+//     build's prefix maps /Engine, /Project, /emsdk, or an Engine/Source top folder, Runtime, Developer, Editor, ThirdParty;
+//     path characters only, letters, digits, _ . + - / \; and an extension a C or C++ compile reads in the engine's source
+//     tree): the field is kept whole; so is an absolute source path of a Mac or Linux build host (an unmapped build,
+//     -WasmKeepSourcePaths: '/', path characters, a source extension) under a module's Source folder ('/Source/', as every
+//     engine, project, plugin and platform module's file is) whose every name is shorter than 32 characters, as the report's
+//     reduced ErrorMessage has always carried it;
+//   . any other run with a '/' in it that starts where a path starts (pathStart): a long package name's root (/Game/, /Engine/,
+//     /Script/, /Memory/, /Temp/, /Config/, /<project>/, or a plugin's mount point the engine logged in this page's life or in
+//     the log being written, "Mount point added: '...' mounted to '/<Root>/'"), the prefix maps /Project/ and /emsdk/, a
+//     relative path (right after './' or '../'), an Engine/Source top folder, Engine/, Plugins/, Platforms/, <project>/, or a
+//     '\' path, is kept when every name in it reads as a name (pathWords: shorter than 32 characters, no '+' or '=', words
+//     split by '_' or '-' that read as names do); else the whole run is masked, so a token used as a folder or file name under
+//     /Game, a plugin's mount or a source folder stays masked (a root the page knows, as the project's name, is a name).
+// Known limits: a token that forms part of a kept relative, drive or mapped [File:] path is kept; a path whose root the page
+// does not know (a plugin mounted at startup, whose mount the engine logs only at Verbose), and an asset or file name of 32 or
+// more characters or one that does not read as words, outside [File:], are masked as before. Kept paths count toward the 300-character line cap
+// and the 400-character card cap. The browser console has the whole line
+const FILE_FIELD = /\[File:([^\]\n]*)\]/g;
+// the source file extensions a [File:] field ends in, for the line mask and the crash report's ErrorMessage (reportFile) alike
+const SOURCE_EXT = '(?:c|cc|cpp|cxx|h|hh|hpp|hpp11|hxx|inl|inc|ipp|def|isph|ih|ispc|m|mm|out|prebuilt)';
+const FILE_FIELD_PATH = new RegExp('^(?:\\.{1,2}[\\\\/]|[A-Za-z]:[\\\\/]|\\/(?:Engine|Project|emsdk)\\/|(?:Runtime|Developer|Editor|ThirdParty)[\\\\/])[A-Za-z0-9_.+\\\\/-]*\\.' + SOURCE_EXT + '$');
+const FILE_FIELD_ABSOLUTE = new RegExp('^\\/[A-Za-z0-9_.+\\/-]*\\.' + SOURCE_EXT + '$');
+const fileFieldKept = (p) => FILE_FIELD_PATH.test(p)
+  || (FILE_FIELD_ABSOLUTE.test(p) && p.indexOf('/Source/') > 0 && p.split('/').every((n) => n.length < 32));
+const PATH_ROOTS = new Set(['Game', 'Engine', 'Script', 'Memory', 'Temp', 'Config', 'Project', 'emsdk']);
+const PATH_TOP = /^(?:Engine|Runtime|Developer|Editor|ThirdParty|Plugins|Platforms)\//;
+// The mount points the engine logged (FPackageName, after startup: game feature plugins and others mounted later), as roots
+const mountRoots = new Set();
+function learnMounts(text) {
+  const s = String(text);
+  if (s.indexOf('Mount point added') < 0) return;
+  for (const m of s.matchAll(/Mount point added: '[^'\n]*' mounted to '\/([A-Za-z0-9_]{1,31})\/'/g)) {
+    if (mountRoots.size < 512) mountRoots.add(m[1]);
+  }
+}
+// Whether a run with a '/' in it starts where a path starts (the run is at 'at' in 'line')
+function pathStart(run, at, line) {
+  if (line[at - 1] === '\\' || line[at + run.length] === '\\') return true;
+  const project = pageMeta('ue-project');
+  if (run[0] === '/') {
+    // after './' or '../' that does not follow a token's character (a JWT's part, a dotted token)
+    if (/(?:^|[^A-Za-z0-9+_=.-])\.{1,2}$/.test(line.slice(Math.max(0, at - 3), at))) return true;
+    const end = run.indexOf('/', 1);
+    const root = end > 0 ? run.slice(1, end) : '';
+    return PATH_ROOTS.has(root) || mountRoots.has(root) || (!!project && root === project);
+  }
+  return PATH_TOP.test(run) || (!!project && run.startsWith(project + '/'));
+}
+// A long run as the mask writes it: kept when it is a path (pathStart) whose every name reads as a name (pathWords), else masked
+// whole (a token, or a path with a token as a folder or file name). Linear in the run's length
+function pathRun(run, at, line) {
+  if (run.indexOf('/') < 0 || !pathStart(run, at, line)) return '[token removed]';
+  const names = run.split('/');
+  // (a root the page knows is a name: MyGame, /ShooterCore; an empty name only at either end: '//' inside is no path's)
+  const project = pageMeta('ue-project');
+  const name = (n) => n === project || PATH_ROOTS.has(n) || mountRoots.has(n) || (n.length < 32 && !/[+=]/.test(n) && pathWords(n));
+  return names.every((n, i) => (n ? name(n) : i === 0 || i === names.length - 1)) ? run : '[token removed]';
+}
+// Whether a path's name reads as a name: words split by '_' or '-', each a lowercase start, then capitalised words and capitals,
+// at most two numbers, no lowercase letter right after a number, no capital with a single lowercase letter inside a word, a
+// vowel in every lowercase run of three or more (MM_Run_Fwd, B_TeleportToUserFacingExperience, T_Wall_01_D, D3D12RHI; not
+// the pieces of a random base64 token)
+function pathWords(name) {
+  const lower = (c) => c >= 'a' && c <= 'z', upper = (c) => c >= 'A' && c <= 'Z', digit = (c) => c >= '0' && c <= '9';
+  const vowel = (from, to) => to - from < 3 || /[aeiouy]/.test(name.slice(from, to));
+  let i = 0;
+  for (const w of name.split(/[_-]/)) {
+    const end = i + w.length;
+    let numbers = 0, j = i;
+    while (j < end && lower(name[j])) j++;
+    if (!vowel(i, j)) return false;
+    for (i = j; i < end; ) {
+      if (upper(name[i])) {
+        for (j = i; j < end && upper(name[j]); ) j++;
+        let k = j;
+        while (k < end && lower(name[k])) k++;
+        if ((k - j === 1 && k < end) || !vowel(j, k)) return false;
+        i = k;
+      } else if (digit(name[i])) {
+        while (i < end && digit(name[i])) i++;
+        if (++numbers > 2 || (i < end && lower(name[i]))) return false;
+      } else return false;
+    }
+    i = end + 1;
+  }
+  return true;
+}
 function redactLine(t) {
   const s = String(t);
-  if (/Command ?Line\s*:|UE_RUN CONFIG|staged_cmdline/i.test(s)) return '[command line removed]';
-  return s
+  if (/Command ?Line\s*[:=]|UE_RUN CONFIG|staged_cmdline/i.test(s)) return '[command line removed]';
+  const masked = s
+    // a URL's credentials (scheme://user:password@host): the userinfo is masked, the host stays
+    .replace(/\b([a-z][a-z0-9+.-]{0,31}:\/\/)[^\s/?#@"'<>]+@/gi, '$1[removed]@')
     // a query (a '?' run with an '=' in it): each '?' run is read once, so a long run without '=' takes linear time
     .replace(/\?[^\s"'<>]*/g, (m) => (m.indexOf('=') > 0 ? '?[query removed]' : m))
-    .replace(/(-?\b(?:auth\w*|token|password|passwd|secret|key|code|ticket|session\w*|epicapp\w*|exchangecode)\s*[=:]\s*)("[^"]*"|\S+)/gi, '$1[removed]')
-    .replace(/[A-Za-z0-9+/_\-]{32,}={0,2}/g, (r) => (/^UECC-\w+-[0-9A-F]{32}_\d+$/.test(r) ? r : '[token removed]'));
+    // a fragment with a value in it (#access_token=..., #frag=tok), as a query is
+    .replace(/#[^\s"'<>]*/g, (m) => (m.indexOf('=') > 0 ? '#[fragment removed]' : m))
+    // a JWT by its shape (a base64url JSON header, "eyJ", then two more dot-separated parts), whatever its parts' lengths
+    .replace(/\beyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*/g, '[token removed]')
+    // a cookie (a Cookie or Set-Cookie header, or a cookie key): to the end of the line, as a header holds several
+    // name=value pairs after "; " whose names say nothing of what they hold
+    .replace(/\b((?:set-)?cookie["']?\s*[=:]\s*)[^\n]*/gi, '$1[removed]')
+    // (a key quoted as JSON writes it, "access_token":"...", and a value in double or single quotes, escaped quotes in it
+    // included, are masked whole. Any name that ends in token, secret or key, in any case (apiKey, accessToken, client_secret),
+    // counts; an HTTP authorization scheme after the key (Authorization: Bearer ...) stays and what follows it is masked)
+    // An unquoted value ends at a ',' that starts another key (apiKey=null,"password":"...": each is masked on its own), so a
+    // match never reaches into the next field's value
+    .replace(/(-?\b(?:auth\w*["']?\s*[=:]\s*(?:(?:Bearer|Basic|Digest|Negotiate|NTLM|Token|Hawk)\s+(?=\S))?|(?:\w*(?:token|secret|key)|password|passwd|passphrase|pass|pwd|pw|code|ticket|sig|signature|session\w*|epicapp\w*|exchangecode)["']?\s*[=:]\s*))("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|(?:[^\s,]|,(?!\s*["']?\w+["']?\s*[=:]))+)/gi, '$1[removed]');
+  // the kept fields' contents, found after the masks above (a mask that reached into a field has consumed it). A field ends at
+  // a ']' before the next line break, so no field ends after a line segment's last ']': each '\n'-separated segment is searched
+  // only up to it, and an unclosed '[File:' after it is not scanned to the segment's end once per prefix
+  const kept = [];
+  let at0 = 0;
+  for (const seg of masked.split('\n')) {
+    const part = seg.slice(0, seg.lastIndexOf(']') + 1);
+    FILE_FIELD.lastIndex = 0;
+    for (let m = FILE_FIELD.exec(part); m; m = FILE_FIELD.exec(part)) {
+      if (fileFieldKept(m[1])) kept.push([at0 + m.index + 6, at0 + m.index + 6 + m[1].length]);
+    }
+    at0 += seg.length + 1;
+  }
+  // the kept ranges are in order and do not overlap, and the runs come in order, so one index walks the ranges
+  let k = 0;
+  return masked.replace(/[A-Za-z0-9+/_\-]{32,}={0,2}/g, (run, at) => {
+    while (k < kept.length && kept[k][1] <= at) k++;
+    if (k < kept.length && at >= kept[k][0]) return run;
+    return /^UECC-\w+-[0-9A-F]{32}_\d+$/.test(run) ? run : pathRun(run, at, masked);
+  });
 }
 function rememberLine(t) {
+  learnMounts(t);
   const line = redactLine(t);
   engineLines.push(line.slice(0, 300));
   if (engineLines.length > 60) engineLines.shift();
@@ -433,6 +688,35 @@ const stackLines = (stack) => String(stack).split('\n').map((l) => l.trim()).fil
   .map((l) => l.replace(/\?(?!>)[^\s]*?(?=(?::\d+){1,2}\)?(?:\s|$)|:wasm-function\[|\)?(?:\s|$))/g, '')).join('\n');
 // A URL's file name (no folders, query or fragment): a stack frame's and a staged file's, as a report names them
 const urlFile = (u) => String(u).replace(/[?#].*$/, '').replace(/\/+$/, '').split('/').pop();
+// A stack frame's file as a report names it: the URL's last path segment only when it is a script, module or page file name
+// (Game.js, Game.wasm, index.html); a frame whose URL names no file (an inline script of the page, at its folder URL), a host,
+// credentials or a path token reads <page>, and a wasm: or blob: URL <wasm> or <blob>. Only the page's own origin names a file
+// (the game's files load from the page's folder, wasm-loader.js locateFile): a frame of another host's script (a portal's ad
+// or analytics tag) reads <other>, and one of a browser extension's script (chrome-extension:, moz-extension:,
+// safari-web-extension:, Safari's webkit-masked-url:, any scheme but http and https) <extension>, so the report names no
+// other site's file and no installed extension (a fingerprint of the player's browser) (UE-415553)
+function frameFile(u) {
+  let path = String(u).replace(/[?#].*$/, '');
+  try {
+    // (against the page's address, so a protocol-relative //host/file.js is another host's and a relative path is the page's)
+    const parsed = new URL(path, location.href);
+    if (parsed.protocol === 'wasm:') return '<wasm>';
+    if (parsed.protocol === 'blob:') return '<blob>';
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '<extension>';
+    if (parsed.origin !== location.origin) return '<other>';
+    path = parsed.pathname;
+  } catch (e) { /* not an absolute URL: its last segment, checked the same way */ }
+  // (a path that ends in a folder names no file, also after the URL parser resolved its dot segments)
+  if (path.endsWith('/')) return '<page>';
+  const file = path.split('/').pop();
+  if (!/^[A-Za-z0-9_.~+-]{1,100}\.(?:m?js|wasm|html?)$/i.test(file)) return '<page>';
+  // (a token used as a file name, shorter than the line mask's 32 characters once the host and folders are gone, reads <page>:
+  // a dot-separated name of 32 characters or more, or of 16 or more with both letters and digits in it; the game's own files,
+  // MyGame-Wasm-Shipping.wasm, wasm-play.js, have neither)
+  const names = file.replace(/\.(?:m?js|wasm|html?)$/i, '').split('.');
+  const token = (n) => n.length >= 32 || (n.length >= 16 && /\d/.test(n) && /[A-Za-z]/.test(n));
+  return names.every((n) => n && !token(n)) ? file : '<page>';
+}
 // A call stack as a report sends it: only its frames, each as "at <function> (<file>:<location>)" (V8) or
 // "<function>@<file>:<location>" (SpiderMonkey, JavaScriptCore), the URL reduced to its file name; a function name is kept only
 // when it is an identifier path (Module._main, $func12, Object.<anonymous>, Foo::Bar), else it reads <function>. Every other
@@ -447,11 +731,16 @@ function reportStack(stack) {
   for (const l of stackLines(stack).split('\n')) {
     let m = v8Frame.exec(l);
     // (a named frame closes its parenthesis, an unnamed one has none)
+    // (a frame of another host's or an extension's script keeps no function name either: its names can identify that script)
     if (m && (m[1] === undefined) === (m[5] === '')) {
-      const at = m[4] || urlFile(m[2]) + m[3];
-      out.push(m[1] === undefined ? 'at ' + at : 'at ' + (frameName(m[1]) || '<function>') + ' (' + at + ')');
+      const file = m[4] ? '' : frameFile(m[2]);
+      const at = m[4] || file + m[3];
+      const foreign = file === '<other>' || file === '<extension>';
+      out.push(m[1] === undefined ? 'at ' + at : 'at ' + ((!foreign && frameName(m[1])) || '<function>') + ' (' + at + ')');
     } else if ((m = otherFrame.exec(l))) {
-      out.push(frameName(m[1]) + '@' + (m[4] || urlFile(m[2]) + m[3]));
+      const file = m[4] ? '' : frameFile(m[2]);
+      const foreign = file === '<other>' || file === '<extension>';
+      out.push((foreign ? '' : frameName(m[1])) + '@' + (m[4] || file + m[3]));
     }
   }
   return out.slice(0, 200).join('\n');
@@ -469,30 +758,52 @@ const trapKinds = new Set(['unreachable', 'unreachable executed', 'unreachable c
   'out of bounds call_indirect', 'call_indirect to a null table entry', 'call_indirect to a signature that does not match',
   'operation does not support unaligned accesses', 'data segment out of bounds', 'array element access out of bounds',
   'dereferencing a null pointer', 'illegal cast']);
+// The [File:] of that line: a path the build mapped (/Engine/..., /Project/..., or relative, the default) is kept as it is
+// when it is one run of letters, digits and _ . + / -; any other path (an absolute one from -WasmKeepSourcePaths or
+// -WasmSeparateDwarf, one with a space, ',', '@' or a letter outside ASCII) is reduced to its file name, or <file> when that
+// does not read as a source file name, so the report keeps a place to bucket on without the builder's folders
+// A kept path is relative to the engine's or project's source tree as the engine's own lines write it: /Engine/, /Project/,
+// ./ or ../, or Engine/Source's Runtime/, Developer/, Editor/ or ThirdParty/ (the roots the line mask keeps, FILE_FIELD_PATH);
+// a reduced file name is one run of letters, digits and _ . + - and needs no further mask
+const reportFile = (path) => {
+  if (/^(?:\/Engine\/|\/Project\/|\.\.?\/|(?:Runtime|Developer|Editor|ThirdParty)\/)[\w.+\/-]{1,280}$/.test(path)
+    && !/(?:^|\/)\.\.?(?:\/|$)/.test(path.replace(/^(?:\.\.\/)+|^\.\//, ''))) return { file: path, mapped: true };
+  const file = path.split(/[\/\\]/).pop();
+  return { file: new RegExp('^[\\w.+-]{1,100}\\.' + SOURCE_EXT + '$', 'i').test(file) ? file : '<file>', mapped: false };
+};
 function reportError(text) {
   const first = String(text).split('\n')[0].trim();
-  const m = /^(Fatal error:|Assertion failed:|Ensure condition failed:)(?: .*?)? ?(\[File:[\w .\/\\:+()-]{1,300}\] \[Line: \d+\])(?:\s|$)/.exec(first);
-  if (m) return m[1] + ' ' + m[2];
+  const m = /^(Fatal error:|Assertion failed:|Ensure condition failed:)(?: .*?)? ?\[File:([^\]\n]{1,300})\] \[Line: (\d{1,9})\](?:\s|$)/.exec(first);
+  if (m) {
+    const where = reportFile(m[2]);
+    const line = m[1] + ' [File:' + where.file + '] [Line: ' + m[3] + ']';
+    return where.mapped ? redactLine(line) : line;
+  }
   const trap = /^(?:Uncaught )?RuntimeError: (.{1,80})$/.exec(first);
   return trap && trapKinds.has(trap[1].toLowerCase()) ? first : '';
 }
 // The crash context's fields a report sends, by section, each with the form its value must have (a RegExp) or the reduction it
-// goes through (a function); a field that is not listed, or whose value does not have its form, is left out. MemoryStats.*: every
-// memory figure the engine writes (numbers). version: a build label (EngineVersion, BuildVersion, Symbols: the build's branch,
-// changelist and SymbolsVersion), one run of printable characters without a space, a quote, "<", ">", "=" or "?"
-const num = /^-?\d{1,20}(?:\.\d{1,6})?$/, flag = /^(?:true|false|0|1)$/i, word = /^[\w .+*:()/-]{0,128}$/, version = /^[^\s"'<>=?&]{0,256}$/;
+// goes through (a function); a field that is not listed, or whose value does not have its form, is left out. Each form is the
+// shape of the values the engine writes, so a field cannot carry free text: the engine's own words (CrashType, EngineMode,
+// BuildConfiguration) by name; names (GameName UE-<Project>, ExecutableName, PlatformName, the RHI's) one run of letters,
+// digits and _ . + -; version: a build label (EngineVersion, BuildVersion, Symbols: the build's branch, changelist and
+// SymbolsVersion), one run of letters, digits and _ . + * @ - (no ':' or '/', so no URL, path or credentials). MemoryStats.*:
+// every memory figure the engine writes (numbers). The page's own fields (Wasm.*) have the forms the page gives them
+const num = /^-?\d{1,20}(?:\.\d{1,6})?$/, flag = /^(?:true|false|0|1)$/i, name = /^[\w.+-]{1,64}$/, version = /^[\w.+*@-]{0,160}$/;
+const crashTypes = /^(?:Crash|Assert|Ensure|Stall|GPUCrash|Hang|AbnormalShutdown|OutOfMemory|VerseRuntimeError)$/;
 const reportFields = {
   RuntimeProperties: { CrashVersion: num, ExecutionGuid: /^[0-9A-F]{32}$/i, CrashGUID: /^UECC-\w+-[0-9A-F]{32}_\d+$/, IsEnsure: flag, IsStall: flag,
-    IsAssert: flag, CrashType: word, ErrorMessage: reportError, CrashReporterMessage: /^(?:Attended|Unattended)?$/, SecondsSinceStart: num,
+    IsAssert: flag, CrashType: crashTypes, ErrorMessage: reportError, CrashReporterMessage: /^(?:Attended|Unattended)?$/, SecondsSinceStart: num,
     IsInternalBuild: flag, IsPerforceBuild: flag, IsWithDebugInfo: flag, IsSourceDistribution: flag, IsUERelease: flag, IsRequestingExit: flag,
-    GameName: word, ExecutableName: word, BuildConfiguration: word, PlatformName: word, PlatformFullName: word, PlatformNameIni: word,
-    EngineMode: word, EngineModeEx: word, EngineVersion: version, EngineCompatibleVersion: version, BuildVersion: version, Symbols: version,
-    CrashDumpMode: num, NumMinidumpFramesToIgnore: num, 'MemoryStats.*': num, CallStack: reportStack,
+    GameName: name, ExecutableName: name, BuildConfiguration: /^(?:Debug|DebugGame|Development|Test|Shipping)$/, PlatformName: name,
+    PlatformFullName: name, PlatformNameIni: name, EngineMode: /^(?:Game|Editor|Server|Commandlet)$/, EngineModeEx: /^(?:Unset|Dirty|Vanilla)$/, EngineVersion: version, EngineCompatibleVersion: version, BuildVersion: version, Symbols: version,
+    CommandLine: reportCommandLine, CrashDumpMode: num, NumMinidumpFramesToIgnore: num, 'MemoryStats.*': num, CallStack: reportStack,
     PCallStack: (v) => '\n' + v.split('\n').filter((l) => /^\s*[\w.+-]{1,128}\s+0x[0-9a-f]{16} \+ [0-9a-f]{1,16}\s*$/i.test(l)).join('\n') + '\n',
     PCallStackHash: /^(?:[0-9A-F]{40})?$/i },
-  PlatformProperties: { 'Wasm.Module': word, 'Wasm.Symbols': word, 'Wasm.ContextSource': word, 'Wasm.PageKind': word, 'Wasm.JsThread': word,
-    'Wasm.Browser': word, 'Wasm.Pointer64': num, 'Wasm.IsGameThread': num, 'Wasm.IsOutOfMemory': num, 'Wasm.HeapBytes': num, 'Wasm.HeapMaxBytes': num },
-  EngineData: { 'RHI.RHIName': word, 'RHI.FeatureLevel': word },
+  PlatformProperties: { 'Wasm.Module': /^[\w.+-]{1,100}\.wasm$/, 'Wasm.Symbols': /^[\w.+-]{1,256}$/, 'Wasm.ContextSource': /^(?:engine|session|page)$/,
+    'Wasm.PageKind': /^(?:abort|out-of-memory|device-lost|network|mismatch|page|ensure)$/, 'Wasm.JsThread': /^(?:main|pthread|unknown)$/,
+    'Wasm.Browser': /^[\w .]{0,64}$/, 'Wasm.Pointer64': num, 'Wasm.IsGameThread': num, 'Wasm.IsOutOfMemory': num, 'Wasm.HeapBytes': num, 'Wasm.HeapMaxBytes': num },
+  EngineData: { 'RHI.RHIName': name, 'RHI.FeatureLevel': name },
 };
 // The crash context as it leaves the page: a new FGenericCrashContext of the listed fields (reportFields), in the engine's order
 function reportContext(xml) {
@@ -500,7 +811,25 @@ function reportContext(xml) {
   for (const [section, fields] of Object.entries(reportFields)) {
     out.push('<' + section + '>');
     const body = (new RegExp('<' + section + '>([^]*?)</' + section + '>').exec(xml) || ['', ''])[1];
-    for (const m of body.matchAll(/<([\w.]+)>([^<]*)<\/\1>/g)) {
+    // The engine writes property names as given (AddCrashPropertyInternal escapes values only), so a game's SetEngineData or
+    // SetGameData key with '<' or '>' could write an element of its own here. A key that holds this section's own tag ends or
+    // opens the section early, so the section's text read here can be plain elements only: a section whose tag comes more than
+    // once in the context is sent empty. Otherwise such a key is written twice around its escaped value, which leaves text that
+    // is not a plain element: a section with any is sent empty too. (A name may repeat: the engine writes CrashReporterMessage
+    // twice, and Wasm.Module comes from the engine and from the page)
+    // (a name may hold '-', as an XML name may: <Build-Flavor> from a game's own data is a plain element)
+    if (xml.split('<' + section + '>').length > 2 || xml.split('</' + section + '>').length > 2) {
+      console.log('PAGE CRASH_REPORT ' + section + ' left out: its tag comes more than once');
+      out.push('</' + section + '>');
+      continue;
+    }
+    const elements = [...body.matchAll(/<([\w.-]+)>([^<]*)<\/\1>/g)];
+    if (body.replace(/<([\w.-]+)>([^<]*)<\/\1>/g, '').trim()) {
+      console.log('PAGE CRASH_REPORT ' + section + ' left out: it holds more than plain elements');
+      out.push('</' + section + '>');
+      continue;
+    }
+    for (const m of elements) {
       const rule = Object.hasOwn(fields, m[1]) ? fields[m[1]] : m[1].startsWith('MemoryStats.') ? fields['MemoryStats.*'] : null;
       const value = xmlUnescape(m[2]);
       const kept = !rule ? null : typeof rule === 'function' ? rule(value) : rule.test(value) ? value : null;
@@ -523,11 +852,209 @@ function cleanContext(xml) {
   }
   return reportContext(xml);
 }
+// ue-crash-detail: "standard" only when the page says so; a page without the meta (a project's template from before the setting)
+// sends the minimal report it always sent
+const crashDetail = () => (pageMeta('ue-crash-detail', 'minimal').trim().toLowerCase() === 'standard' ? 'standard' : 'minimal');
+// The project's [CrashReportClient] bSendLogFile as UAT wrote it (CrashReportCoreConfig.cpp; CrashReportClient's own default,
+// Programs/CrashReportClient/Config/DefaultEngine.ini, is true)
+const crashSendsLog = () => pageMeta('ue-crash-send-log', '1') !== '0';
+// A standard report's error message: the engine appends the JavaScript stack to a fatal message, a frame on each line with
+// the page's address in it, so each frame line is written as the call stack's frames are (reportStack: the URL as its file
+// name), and any other URL of this page's own (or a blob:) is reduced to its file name the same way (frameFile); another
+// host's URL stays for the line mask (its query masked)
+// (a line is a frame only in a frame's own form: V8's "at ...", or SpiderMonkey's and JavaScriptCore's "<function>@" before a
+// URL or a "[wasm code]" location, so a line of the message's text with an '@' in it, an address, is not taken for one; a URL
+// keeps parentheses it holds in pairs, and gives back a closing one the text around it opened)
+const messageFrame = (l) => /^\s*at\s/.test(l) || /@(?:(?:blob:)?https?:\/\/|\[(?:wasm|native) code\])/i.test(l);
+function reportMessage(text) {
+  return String(text).split('\n').map((l) => (messageFrame(l) && reportStack(l)) || l.replace(/\b(?:blob:)?https?:\/\/[^\s"'<>]+/gi, (m) => {
+    let u = m, tail = '';
+    while (u.endsWith(')') && (u.match(/\(/g) || []).length < (u.match(/\)/g) || []).length) { u = u.slice(0, -1); tail = ')' + tail; }
+    const file = frameFile(u);
+    return (file === '<other>' || file === '<extension>' ? u : file) + tail;
+  })).join('\n');
+}
+// The crash context as CrashReportClient sends it (ue-crash-detail standard): every section and field the engine wrote, with
+// the changes CrashReportClient makes before its upload (FPrimaryCrashProperties::UpdateIDs, FGenericErrorReport::SetUserComment):
+// UserName only for an internal build; EpicAccountId, and the ID the game keeps for this browser (MachineId, LoginId), only
+// when the player ticked "Allow us to contact you" in the send dialog (contact; never without the dialog: consent "always",
+// an ensure; the InfoSec review of web crash reports: the browser ID is the same for every game of the site and every load,
+// so it goes with the player's opt-in, as the account ID does); the command line replaced with "CommandLineRemoved"
+// outside internal builds. UserDescription and bAllowToBeContacted are left out: the send dialog's withPlayer adds them, so a
+// report carries each once. The structural rule of the minimal report stays: a
+// section that holds anything but plain elements (a game key with '<' or '>', which the engine writes unescaped) is sent
+// empty. The error message (free text the page itself fills for a trap or a script error) has its frames and the page's URLs
+// reduced (reportMessage), then passes the page's line mask (redactLine), as the log does; the call stack keeps its frames,
+// each URL as its file name (reportStack). Every other field passes the same reduction and mask (the InfoSec review of web
+// crash reports: a game can write anything in UserActivityHint, BuildURL, GameSessionID or its GameData), unless its value
+// has the form the minimal report lists the field with (reportFields: a GUID or a version label is no free text, and the
+// mask would take a GUID for a token) or it is one of the IDs the report carries as they are (the browser and account IDs,
+// sent only with the player's tick)
+const listedForm = (section, name, value) => {
+  const fields = reportFields[section] || {};
+  const rule = Object.hasOwn(fields, name) ? fields[name] : name.startsWith('MemoryStats.') ? fields['MemoryStats.*'] : null;
+  return rule instanceof RegExp && rule.test(value);
+};
+function standardContext(xml, contact) {
+  const internal = /^(true|1)$/i.test(xmlField(xml, 'IsInternalBuild'));
+  // (masked as one text, so a key and its value on two lines are masked too)
+  const masked = (v) => (v.trim() ? redactLine(reportMessage(v)) : v);
+  // (the command line: the page's own options, as a minimal report has them (reportCommandLine); with none, CrashReportClient's
+  // CommandLineRemoved outside an internal build)
+  const options = reportCommandLine();
+  const id = contact ? null : '';
+  const set = { UserName: internal ? null : '', EpicAccountId: id, MachineId: id, LoginId: id, CommandLine: options || (internal ? null : 'CommandLineRemoved') };
+  const out = ['<?xml version="1.0" encoding="UTF-8"?>', '<FGenericCrashContext>'];
+  const root = (/<FGenericCrashContext>([^]*)<\/FGenericCrashContext>/.exec(xml) || ['', ''])[1];
+  for (const sec of root.matchAll(/<([A-Za-z]\w*)>([^]*?)<\/\1>/g)) {
+    const [, section] = sec;
+    let body = sec[2];
+    // (the one nested block the engine writes in RuntimeProperties, FGenericCrashContext::AddGPUBreadcrumbs: its GPU marker
+    // names are left out with it, so the rest of the section is still sent)
+    if (section === 'RuntimeProperties' && /<GPUBreadcrumbs>/.test(body)) {
+      body = body.replace(/<GPUBreadcrumbs>[^]*?<\/GPUBreadcrumbs>/g, '');
+      console.log('PAGE CRASH_REPORT GPUBreadcrumbs left out');
+    }
+    out.push('<' + section + '>');
+    if (body.replace(/<([\w.-]+)>([^<]*)<\/\1>/g, '').trim()) {
+      console.log('PAGE CRASH_REPORT ' + section + ' left out: it holds more than plain elements');
+      out.push('</' + section + '>');
+      continue;
+    }
+    const seen = new Set();
+    for (const m of body.matchAll(/<([\w.-]+)>([^<]*)<\/\1>/g)) {
+      let value = xmlUnescape(m[2]);
+      let done = false;
+      if (section === 'RuntimeProperties') {
+        if (Object.hasOwn(set, m[1]) && set[m[1]] !== null) { value = set[m[1]]; done = true; }
+        // (a call stack's frames with each URL as its file name, as a minimal report has them: the line mask would mask the
+        // page's address in every frame, and the module's file name with it)
+        if (m[1] === 'CallStack') { value = reportStack(value); done = true; }
+        // (the portable call stack's frame lines only, as a minimal report has them: the line mask would take a long module
+        // name for a token, and the frame could not be symbolized)
+        if (m[1] === 'PCallStack') { value = reportFields.RuntimeProperties.PCallStack(value); done = true; }
+        if (m[1] === 'UserDescription' || m[1] === 'bAllowToBeContacted') continue;
+        if (m[1] === 'MachineId' || m[1] === 'LoginId' || m[1] === 'EpicAccountId') done = true;
+        seen.add(m[1]);
+      }
+      if (!done && !listedForm(section, m[1], value)) value = masked(value);
+      out.push('<' + m[1] + '>' + xmlEscape(value) + '</' + m[1] + '>');
+    }
+    if (section === 'RuntimeProperties') {
+      // (a context the page built, or one from before the engine wrote them, gets the fields CrashReportClient sets; the browser
+      // ID fields only where the engine writes them)
+      for (const [k, v] of Object.entries(set)) if (!seen.has(k) && v !== null && k !== 'CommandLine' && k !== 'MachineId' && k !== 'LoginId') out.push('<' + k + '>' + v + '</' + k + '>');
+    }
+    out.push('</' + section + '>');
+  }
+  out.push('</FGenericCrashContext>', '');
+  return out.join('\n');
+}
+// A context as it leaves, by ue-crash-detail: the minimal list of fields (cleanContext) or CrashReportClient's (standardContext).
+// The module rename of cleanContext applies to both. contact: the player ticked "Allow us to contact you" (standard only: the
+// account ID is sent)
+function leavingContext(xml, contact) {
+  if (crashDetail() !== 'standard') return cleanContext(xml);
+  const bin = crashBinaries();
+  const named = xmlField(xml, 'Wasm.Module');
+  if (bin.module && named && named !== bin.module) {
+    xml = xml.replace(/<PCallStack>[^]*?<\/PCallStack>/, (s) => s.split('\n').map((l) => (l.startsWith(named + ' ') ? bin.module + l.slice(named.length) : l)).join('\n'));
+    xml = xmlSet(xml, 'Wasm.Module', xmlEscape(bin.module));
+  }
+  return standardContext(xml, !!contact);
+}
+// The game's log of this page load (OPFS logs/<Project>.log; the engine names its file in globalThis.ueLogFile), as "Download
+// the log" and a standard report take it: { name, text, why, error, cut }. Without the engine's start-up line of the ID it keeps
+// for this browser and any line that names the login or Epic account ID (a standard report's context carries the IDs it sends).
+// tailBytes: read at most the file's last that many bytes, from its first whole line (cut: the bytes left out before it);
+// forUpload: a file last written in the stop's own millisecond is not taken either (it may be another tab's write)
+async function readGameLog({ tailBytes = 0, forUpload = false } = {}) {
+  // UE's log lives in OPFS (Saved/Logs/<Project>.log, lowercased by the icase backend), unless Saved is in memory. The engine
+  // names its file in globalThis.ueLogFile (WasmPlatformOutputDevices.cpp, when it picks the file at start-up): <Project>_2.log
+  // when another tab of this site holds <Project>.log
+  const named = typeof window.ueLogFile === 'string' && window.ueLogFile ? window.ueLogFile : '';
+  const name = (named || (pageMeta('ue-project') || 'game') + '.log').toLowerCase();
+  // Saved in memory this load: the browser refused OPFS (wasm-loader.js set ueSavedInMemory), or the engine's rule keeps it there
+  // (?saved=memory, iOS: wasm-compat.js threading().savedOnOpfs, the rule WasmStartup.cpp applies)
+  const refusedOpfs = window.ueSavedInMemory === true;
+  const savedInMemory = refusedOpfs || !!(window.ueCompat && typeof window.ueCompat.threading === 'function' && window.ueCompat.threading().savedOnOpfs === false);
+  try {
+    // Only this page load's log (UE-415553). OPFS is shared by every page of this site, so a file there is this load's only when
+    // this load's engine wrote it: the engine started, named its log (a stop before it picked its log, a module that did not
+    // compile or a memory the browser refused, leaves the file of an earlier session, or of another tab running the game now),
+    // and keeps Saved on OPFS (with Saved in memory the OPFS file of that name is an earlier session's, or another tab's that
+    // writes it now). The engine holds the file it named with the one sync access handle OPFS gives a file
+    // (WasmPlatformOutputDevices.cpp: another tab's engine takes <Project>_2.log), so no other page writes it while it runs. Its
+    // Workers end when the game stops (stopGame), which lets go of the file: a tab opened after that may take the name and write
+    // it, so a file last written after the stop is that tab's
+    if (!engineRan) throw Object.assign(new Error('the game did not start in this page load'), { name: 'NotStarted' });
+    if (!named) throw Object.assign(new Error('the game stopped before it opened its log'), { name: 'NotNamed' });
+    if (savedInMemory) throw Object.assign(new Error('the game keeps Saved in memory in this page load'), { name: 'SavedInMemory' });
+    const root = await navigator.storage.getDirectory();
+    const logs = await (await root.getDirectoryHandle('logs')).getFileHandle(name);
+    const file = await logs.getFile();
+    // (no margin: a write after the stop may be another tab's, so it fails closed, as does a file with no time; an engine still
+    // running holds the file, so no other page has written it)
+    if (!(typeof file.lastModified === 'number' && (forUpload && stoppedAt ? file.lastModified < stoppedAt : file.lastModified <= (stoppedAt || Date.now())))) {
+      throw Object.assign(new Error('the log file was written after the game stopped (it may be another tab\'s)'), { name: 'NotThisSession' });
+    }
+    // without the engine's start-up line of the ID it keeps for this browser (App.cpp: "MachineId=<LoginId>", the field a crash
+    // report leaves out), and any line that names the login or Epic account ID
+    // (only the tail when asked: a long session's log is not read whole for a report that keeps its end)
+    const tail = tailBytes > 0 && typeof file.size === 'number' && file.size > tailBytes && typeof file.slice === 'function';
+    let raw = await (tail ? file.slice(file.size - tailBytes) : file).text();
+    let cut = 0;
+    if (tail) {
+      const nl = raw.indexOf('\n');
+      cut = file.size - tailBytes + (nl >= 0 ? new TextEncoder().encode(raw.slice(0, nl + 1)).length : tailBytes);
+      raw = nl >= 0 ? raw.slice(nl + 1) : '';
+    }
+    const text = raw.split('\n').filter((l) => !/\b(?:MachineId|LoginId|EpicAccountId)\s*[=:]/i.test(l)).join('\n');
+    return { name, text, why: text ? '' : 'The game\'s log (' + name + ') is empty.', error: '', cut };
+  } catch (e) {
+    const kind = e && e.name;
+    const why = kind === 'NotStarted' ? 'The game did not start, so it wrote no log of its own.'
+      : kind === 'NotNamed' ? 'The game stopped before it opened its log, so this file has no log of the game.'
+      : kind === 'SavedInMemory' ? (refusedOpfs
+        ? 'The game\'s log is kept in memory in this browser (it does not let the game store files here, e.g. in private browsing), so the page cannot read it.'
+        : 'The game\'s log is kept in memory in this browser (Saved is in memory: iOS, or ?saved=memory), so the page cannot read it.')
+      : kind === 'NotFoundError' ? 'The game\'s log (' + name + ') is not in this site\'s storage.'
+      : kind === 'NotThisSession' ? 'The game\'s log file in this site\'s storage was written after the game stopped, so it may be another tab\'s and this file has no log of the game.'
+      : 'The game\'s log could not be read (' + e + ').';
+    return { name, text: '', why, error: String(e && e.message ? e.message : e), cut: 0 };
+  }
+}
+// The log a standard report carries (CrashReportClient uploads the game's log with bSendLogFile): this page load's game log,
+// each line through the page's line mask (redactLine: no command line, query, key=value secret or token-like run), at most its
+// last 4 MiB (UTF-8 bytes, as uploaded). { file: <Project>.log, text } or { file: '', why } when there is none (the game did not
+// start, Saved in memory)
+const CRASH_LOG_MAX = 4 * 1024 * 1024;
+async function crashLogFile() {
+  if (crashDetail() !== 'standard' || !crashSendsLog()) return { file: '', text: '', why: 'not sent (' + (crashDetail() !== 'standard' ? 'ue-crash-detail minimal' : 'ue-crash-send-log 0') + ')' };
+  const log = await readGameLog({ tailBytes: CRASH_LOG_MAX, forUpload: true });
+  if (!log.text) return { file: '', text: '', why: log.why };
+  learnMounts(log.text);
+  let text = log.text.split('\n').map(redactLine).join('\n');
+  let cut = log.cut;
+  // (the mask can lengthen a line: the cap is applied again to the masked bytes, at a character's start, with room kept for
+  // the line that says how much was left out)
+  const room = CRASH_LOG_MAX - 64;
+  const bytes = new TextEncoder().encode(text);
+  if (bytes.length > room) {
+    let start = bytes.length - room;
+    while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++;
+    text = new TextDecoder().decode(bytes.subarray(start));
+    cut += start;
+  }
+  if (cut) text = '[the log\'s first ' + cut + ' bytes left out]\n' + text;
+  return { file: (pageMeta('ue-project') || 'game').replace(/[^\w.+-]/g, '_').slice(0, 100) + '.log', text, why: '' };
+}
 // The crash type of a context the page completes, by the page's kind (the engine's own context has its type: OutOfMemory
 // after FPlatformMemory::OnOutOfMemory, GPUCrash after the RHI's lost device, WasmPlatformCrashContext.cpp)
 const pageCrashTypes = { 'out-of-memory': 'OutOfMemory', 'device-lost': 'GPUCrash' };
-// The crash context to send: the engine's (masked), else its session template or a minimal context completed from what the
-// page saw. kind: the page's kind (abort, out-of-memory, device-lost, page)
+// The crash context of a stop: the engine's, else its session template or a minimal context completed from what the page saw,
+// with the page's fields; leavingContext then reduces it as ue-crash-detail says. kind: the page's kind (abort, out-of-memory,
+// device-lost, page)
 async function crashContext(block, kind, message) {
   const bin = crashBinaries();
   let xml = block && block.context ? block.context : '';
@@ -556,7 +1083,7 @@ async function crashContext(block, kind, message) {
     xml = xmlSet(xml, 'SecondsSinceStart', String(Math.max(0, Math.round(((crashSeen.first || performance.now()) - started) / 1000))));
   }
   // what the page knows: its kind, the thread of a trap's JavaScript stack
-  return cleanContext(pageFields(xml, [['Wasm.ContextSource', source], ['Wasm.PageKind', kind], ...(source === 'engine' ? [] : [['Wasm.JsThread', crashSeen.thread || 'unknown']])]));
+  return pageFields(xml, [['Wasm.ContextSource', source], ['Wasm.PageKind', kind], ...(source === 'engine' ? [] : [['Wasm.JsThread', crashSeen.thread || 'unknown']])]);
 }
 // The page's own platform fields added to a context (a stop's and an ensure's): the given ones, the browser's name, major version
 // and OS (what the upload's own User-Agent header says), the module and its symbol map; each replaces any the context had
@@ -610,11 +1137,20 @@ async function zlib(bytes) {
 // The JSON report (ue-crash-format json, and WasmCrashInfo.json in the container), from the context as it leaves (cleanContext):
 // its kind, the context's type, GUID, reduced error message and call stack, and the staged binaries' file names and sha1s (the
 // build's public file hashes)
-function crashJson(kind, xml) {
+function crashJson(kind, xml, log) {
   const bin = crashBinaries();
+  const detail = crashDetail();
   return { version: 3, project: pageMeta('ue-project'), kind, crash_type: xmlField(xml, 'CrashType'), crash_guid: xmlField(xml, 'CrashGUID'),
     error_message: xmlField(xml, 'ErrorMessage'), callstack: xmlField(xml, 'CallStack'), context_source: xmlField(xml, 'Wasm.ContextSource') || (kind === 'ensure' ? 'engine' : 'page'),
-    files: bin.files.map((f) => ({ url: urlFile(f.url), ...(/^[0-9a-f]{1,128}$/i.test(f.sha1 || '') ? { sha1: f.sha1 } : {}) })), symbols: bin.symbols };
+    files: bin.files.map((f) => ({ url: urlFile(f.url), ...(/^[0-9a-f]{1,128}$/i.test(f.sha1 || '') ? { sha1: f.sha1 } : {}) })), symbols: bin.symbols,
+    // what the player gave in the send dialog (withPlayer): the opt-in to be contacted (false unless the player ticked it), and
+    // the comment and the address only when there are any
+    allow_contact: xmlField(xml, 'bAllowToBeContacted') === 'true',
+    ...(xmlField(xml, 'UserDescription') ? { user_comment: xmlField(xml, 'UserDescription') } : {}),
+    ...(xmlField(xml, 'Wasm.UserContact') ? { contact: xmlField(xml, 'Wasm.UserContact') } : {}),
+    // (standard: the log's file name in the upload, or why there is none)
+    // (standard only: a minimal report's fields are as before the setting)
+    ...(detail === 'standard' ? { detail, log: log && log.file ? log.file : '', ...(log && !log.file && log.why ? { log_missing: log.why } : {}) } : {}) };
 }
 // What an upload's log line says, so the receiver can find the report: its CrashGUID, the endpoint (origin and path; never
 // its query) and the response's own request id. A cross-origin response shows the page a header only when it lists it in
@@ -630,30 +1166,44 @@ function crashRequestId(response) {
   return 'none';
 }
 // One report in the chosen format, ready to upload: { format, kind, guid, target, type, body }; kind 'ensure' is the engine's
-// non-fatal report (its own context); xml: the context as it leaves (cleanContext)
-async function crashBuild(url, kind, xml) {
+// non-fatal report (its own context); xml: the context as it leaves (leavingContext); log: crashLogFile's (standard only)
+async function crashBuild(url, kind, xml, log) {
   const format = pageMeta('ue-crash-format', 'json') === 'crc' ? 'crc' : 'json';
-  const report = crashJson(kind, xml);
+  const report = crashJson(kind, xml, log);
+  const withLog = !!(log && log.file && log.text);
   let body, type, target = url;
   if (format === 'json') {
-    body = new TextEncoder().encode(JSON.stringify({ ...report, context: xml }));   // bytes: the keepalive limit counts them
+    body = new TextEncoder().encode(JSON.stringify({ ...report, context: xml, ...(withLog ? { log_text: log.text } : {}) }));   // bytes: the keepalive limit counts them
     type = 'application/json';
   } else {
     const encode = (s) => new TextEncoder().encode(s);
     const folder = xmlField(xml, 'CrashGUID') || 'UECC-Wasm-unknown_0000';
     const files = [{ name: 'CrashContext.runtime-xml', data: encode(xml) }, { name: 'WasmCrashInfo.json', data: encode(JSON.stringify(report, null, 1)) }];
+    // (CrashReportClient uploads the game's log beside the context, under the log's own file name)
+    if (withLog) files.push({ name: log.file, data: encode(log.text) });
     body = await zlib(crashContainer(folder, files));
     type = 'application/octet-stream';
-    // FCrashUploadToDataRouter's query: AppID, AppVersion (the engine version), AppEnvironment (Dev for an internal build),
-    // UploadType, UserID (LoginId|EpicAccountId|OperatingSystemId, each empty: a report carries no id of the player or browser)
-    const params = new URLSearchParams({ AppID: 'CrashReporter', AppVersion: xmlField(xml, 'EngineVersion'),
-      AppEnvironment: /^(true|1)$/i.test(xmlField(xml, 'IsInternalBuild')) ? 'Dev' : 'Release', UploadType: 'crashreports', UserID: '||' });
-    const u = new URL(url);
-    u.hash = '';
-    params.forEach((v, k) => u.searchParams.set(k, v));
-    target = u.toString();
   }
+  target = crashTarget(url, xml);
   return { format, kind, guid: crashGuid(xml), target, type, body };
+}
+// Where a report goes, whole (the upload's URL, and what the send dialog's details show): the endpoint without a fragment; the
+// crc format adds FCrashUploadToDataRouter's query: AppID, AppVersion (the engine version), AppEnvironment (Dev for an internal
+// build), UploadType, UserID (LoginId|EpicAccountId|OperatingSystemId: minimal, each empty, a report carries no id of the player
+// or browser; standard, the context's LoginId and EpicAccountId as it sends them, so both empty without the player's tick, and
+// no operating system ID, which the web has none of)
+// (Data Router refuses a report without an AppVersion: the minimal context the page builds before the engine registered its
+// crash block has no EngineVersion)
+function crashTarget(url, xml) {
+  const u = new URL(url);
+  u.hash = '';
+  if (pageMeta('ue-crash-format', 'json') === 'crc') {
+    const params = new URLSearchParams({ AppID: 'CrashReporter', AppVersion: xmlField(xml, 'EngineVersion') || 'Wasm-unknown',
+      AppEnvironment: /^(true|1)$/i.test(xmlField(xml, 'IsInternalBuild')) ? 'Dev' : 'Release', UploadType: 'crashreports',
+      UserID: crashDetail() === 'standard' ? [xmlField(xml, 'LoginId'), xmlField(xml, 'EpicAccountId')].map((v) => v.replace(/[^\w-]/g, '').slice(0, 64)).join('|') + '|' : '||' });
+    params.forEach((v, k) => u.searchParams.set(k, v));
+  }
+  return u.toString();
 }
 // One upload of a built report (crashBuild); a retry sends the same bytes
 async function crashPost(r) {
@@ -665,13 +1215,80 @@ async function crashPost(r) {
   if (!response || response.status < 200 || response.status >= 300) throw new Error('the endpoint answered HTTP ' + (response && response.status));
 }
 let crashSent = false;
-let crashPending = null;   // the stop's report as it is built: a promise of crashBuild's result, or of null when none is sent
+let crashPending = null;   // the stop's report as it is assembled: a promise of { url, kind, full, xml, log } (prepared), or of null when none is sent
 // Out-of-memory stops are reported only when the project asks for them (ue-crash-oom 1, setting bCrashReportOutOfMemory): on
 // phones and tablets the browser's memory limit, not a bug, ends most of them
 const reportsOutOfMemory = () => pageMeta('ue-crash-oom', '0') === '1';
-// The stop's report is settled and built at the stop under either consent, from what the page has then (its crash block, the
-// JavaScript stacks), so a later error (a render-fence timeout after a main-thread stop, say) cannot supply its context; under
-// consent "ask" the click only uploads it, and nothing leaves before the click
+// What the player adds in the send dialog (consent "ask" only; UE-415554), as CrashReportClient's dialog has it: a comment
+// (UserDescription, at most CrashReportClient's UserCommentSizeLimit default of 4000 characters) and "Allow us to contact you"
+// (bAllowToBeContacted), which is off until the player ticks it (the InfoSec review of web crash reports); with it ticked, the
+// email address the player types (Wasm.UserContact), and under ue-crash-detail standard the context's EpicAccountId, which is
+// what CrashReportClient's opt-in adds (playerContext). The comment passes the page's line mask (redactLine), as every line the page writes out does, so a pasted
+// address's query or a token in it is masked (as one text, so a key and its value on two lines are masked too); the dialog's details show the report as it leaves. A report sent without the
+// dialog (consent "always", an ensure) says bAllowToBeContacted false and carries no comment and no address
+const COMMENT_LIMIT = 4000;
+// The address is checked where the player types it, so what the report carries is a plain address and nothing else: ASCII
+// only, a local part of RFC 5322's atext and dots (no space, control, bidirectional or zero-width character, look-alike letter
+// or quote), a domain of letters, digits and hyphens with at least one dot
+const CONTACT_SHAPE = /^(?=[^@]{1,64}@)[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
+// (at most COMMENT_LIMIT UTF-16 units, never cut between the two halves of a character)
+const clipComment = (t) => t.length <= COMMENT_LIMIT ? t : t.slice(0, COMMENT_LIMIT).replace(/[\uD800-\uDBFF]$/, '');
+// Characters that change how a comment reads without being seen, Unicode's format characters (bidirectional controls, marks
+// and isolates, zero-width characters, the soft hyphen, the byte order mark): left out of the comment; the line and paragraph
+// separators are written as line breaks
+const INVISIBLE = /\p{Cf}/gu;
+// The comment's own masks, after the page's line mask (redactLine): a value after a key whose letters mix Latin with Cyrillic
+// or Greek (a look-alike of a key the line mask knows, "password" with a Cyrillic letter for its "a": no word of any language
+// mixes them), and a run of 20 or more letters and digits with both in it (a code or token shorter than the line mask's 32);
+// a run next to a '/' or '\' is a path's name, left to the line mask's path rule
+const MIXED_KEY = /(?=[\p{L}\p{N}_-]*\p{Script=Latin})(?=[\p{L}\p{N}_-]*[\p{Script=Cyrillic}\p{Script=Greek}])[\p{L}\p{N}_-]+(["']?\s*[=:]\s*)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s,]+)/gu;
+function commentMask(t) {
+  return t.replace(MIXED_KEY, (m, sep, value) => m.slice(0, m.length - sep.length - value.length) + sep + '[removed]')
+    .replace(/[A-Za-z0-9+_-]{20,}={0,2}/g, (run, at, s) => (/[A-Za-z]/.test(run) && /\d/.test(run) && !/^UECC-/.test(run)
+      && !/[/\\]/.test((s[at - 1] || '') + (s[at + run.length] || '')) ? '[token removed]' : run));
+}
+// The full-width forms of ASCII (U+FF01 to U+FF5E, a full-width "=" in "password=") as ASCII, so the masks read them; no other
+// compatibility mapping (NFKC would turn some characters into a space and a mark, which ends a value early)
+const halfWidth = (t) => t.replace(/[\uFF01-\uFF5E]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));
+function playerInput(comment, allowContact, address) {
+  const text = clipComment(halfWidth(String(comment || '').normalize('NFC')).replace(/\r\n?|[\u2028\u2029]/g, '\n').replace(INVISIBLE, '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim());
+  const contact = allowContact ? String(address || '').trim() : '';
+  const valid = !!allowContact && contact.length <= 254 && CONTACT_SHAPE.test(contact);
+  return { comment: text ? clipComment(commentMask(redactLine(text))) : '', allowContact: valid, contact: valid ? contact : '',
+    // (ticked without a usable address: the dialog asks for one instead of sending)
+    contactMissing: !!allowContact && !valid };
+}
+// A report's context (as leavingContext left it, without either field) with the player's fields, in CrashReportClient's places:
+// UserDescription and bAllowToBeContacted in RuntimeProperties; the page's own Wasm.UserContact in PlatformProperties
+function withPlayer(xml, player) {
+  const p = player || { comment: '', allowContact: false, contact: '' };
+  let out = xml.replace('</RuntimeProperties>', () => (p.comment ? '<UserDescription>' + xmlEscape(p.comment) + '</UserDescription>\n' : '')
+    + '<bAllowToBeContacted>' + (p.allowContact ? 'true' : 'false') + '</bAllowToBeContacted>\n</RuntimeProperties>');
+  if (p.allowContact && p.contact) out = out.replace('</PlatformProperties>', () => '<Wasm.UserContact>' + xmlEscape(p.contact) + '</Wasm.UserContact>\n</PlatformProperties>');
+  return out;
+}
+// The stop's context as it leaves for one player input (crashReport's prepared): a standard report sends the account and
+// browser IDs only when the player ticked "Allow us to contact you" (with a usable address), so its context is rebuilt then;
+// otherwise the one assembled at the stop
+function playerContext(prepared, player) {
+  const contact = !!(player && player.allowContact);
+  return withPlayer(contact && crashDetail() === 'standard' ? leavingContext(prepared.full, true) : prepared.xml, player);
+}
+// What the dialog's "Show details" shows: the files the report is made of, as they leave (the json format's body, or the crc
+// container's files, a standard report's log too), and where they go (the whole URL the upload uses, its query included)
+function reportPreview(prepared, xml) {
+  const format = pageMeta('ue-crash-format', 'json') === 'crc' ? 'crc' : 'json';
+  const log = prepared.log;
+  const withLog = !!(log && log.file && log.text);
+  const report = crashJson(prepared.kind, xml, log);
+  const to = 'POST ' + crashTarget(prepared.url, xml) + '\n\n';
+  return format === 'json' ? to + JSON.stringify({ ...report, context: xml, ...(withLog ? { log_text: log.text } : {}) }, null, 1)
+    : to + 'CrashContext.runtime-xml\n' + xml + '\nWasmCrashInfo.json\n' + JSON.stringify(report, null, 1) + (withLog ? '\n' + log.file + '\n' + log.text : '');
+}
+// The stop's report is settled and assembled at the stop under either consent, from what the page has then (its crash block,
+// the JavaScript stacks), so a later error (a render-fence timeout after a main-thread stop, say) cannot supply its context;
+// under consent "ask" the button opens the send dialog, and nothing leaves before its Send
 function crashReport(kind, message) {
   const url = crashUrl();
   if (!url || crashPending) return;
@@ -682,57 +1299,204 @@ function crashReport(kind, message) {
     const block = await crashSettle();
     const args = (window.Module && Array.isArray(Module.arguments) ? Module.arguments : []).map(String);
     if ((block && block.flags & 1) || args.some((a) => /^-nocrashreports$/i.test(a))) { console.log('PAGE CRASH_REPORT not sent: -nocrashreports'); return null; }
-    const xml = await crashContext(block, kind, message);
+    const full = await crashContext(block, kind, message);
+    // (as it leaves without the player's tick: a standard report's context is rebuilt with the account ID for a ticked send)
+    const xml = leavingContext(full, false);
     guid = crashGuid(xml);
     // (the engine's context can say out-of-memory where the page saw only the abort that followed it)
     if (xmlField(xml, 'CrashType') === 'OutOfMemory' && !reportsOutOfMemory()) { console.log('PAGE CRASH_REPORT not sent: out of memory (ue-crash-oom 0)'); return null; }
     console.log('PAGE CRASH_CONTEXT ' + JSON.stringify({ source: xmlField(xml, 'Wasm.ContextSource') === 'engine' ? 'engine' : block && block.session ? 'session' : 'page',
       type: xmlField(xml, 'CrashType'), guid: xmlField(xml, 'CrashGUID'), frames: (xml.match(/^.* 0x0{16} \+ /gm) || []).length }));
-    return crashBuild(url, kind, xml);
+    // (the log as it was at the stop; the report's context and log are what the note describes, the comment is the player's)
+    const log = await crashLogFile();
+    if (crashDetail() === 'standard') console.log('PAGE CRASH_REPORT detail standard: log ' + (log.file ? log.file + ' ' + log.text.length + ' characters' : 'none (' + log.why + ')'));
+    return { url, kind, full, xml, log };
   })().catch((e) => { console.log('PAGE CRASH_REPORT failed, CrashGUID ' + guid + ': ' + e); return null; });
   const b = $('report');
-  // (a report that will not be sent is not offered: the button and its note are withdrawn)
+  // (a report that will not be sent is not offered: the button, its note and the dialog are withdrawn, and the dialog no longer opens)
+  let withdrawn = false;
   crashPending.then((r) => {
     if (r) return;
-    if (b) b.hidden = true;
-    const note = $('report-note');
-    if (note) note.hidden = true;
+    withdrawn = true;
+    for (const id of ['report', 'report-note', 'report-dialog']) { const e = $(id); if (e) e.hidden = true; }
   });
-  const send = async () => {
-    if (crashSent) return;
+  // one built report per player input: a retry of the same input sends the same bytes
+  const built = new Map();
+  // (true: uploaded; false: not uploaded; null: one was uploaded already or is on its way, so this asks for nothing)
+  const send = async (player) => {
+    if (crashSent) return null;
     crashSent = true;
-    if (b) { b.disabled = true; b.textContent = T('Send a report'); }
-    const report = await crashPending;
-    if (!report) { if (b) b.textContent = 'Report not sent'; return; }
+    const prepared = await crashPending;
+    if (!prepared) { if (b) { b.disabled = true; b.textContent = 'Report not sent'; } return false; }
+    const key = JSON.stringify(player || null);
+    let report = null;
     try {
+      if (!built.has(key)) built.set(key, crashBuild(prepared.url, prepared.kind, playerContext(prepared, player), prepared.log));
+      report = await built.get(key);
       await crashPost(report);
-      if (b) b.textContent = 'Report sent';
+      if (b) { b.hidden = false; b.disabled = true; b.textContent = T('Report sent'); b.onclick = null; }
+      return true;
     } catch (e) {
-      console.log('PAGE CRASH_REPORT failed, CrashGUID ' + report.guid + ': ' + e);
-      // a failed upload can be sent again from the card (with consent always too)
+      // (a build that failed is not kept: a retry builds it again; a built report that failed to upload is sent again as is)
+      if (!report) built.delete(key);
+      console.log('PAGE CRASH_REPORT failed, CrashGUID ' + (report ? report.guid : crashGuid(prepared.xml)) + ': ' + e);
+      // a failed upload can be sent again (with consent always from the card's button, under ask from the dialog)
       crashSent = false;
-      if (b) { b.disabled = false; b.hidden = false; b.onclick = send; }
+      if (b && !player) { b.disabled = false; b.hidden = false; b.onclick = () => send(null); }
+      return false;
     }
   };
-  if (pageMeta('ue-crash-consent', 'ask') === 'always') { send(); return; }
-  if (b) { b.hidden = false; b.onclick = send; reportNote(url); }
+  if (pageMeta('ue-crash-consent', 'ask') === 'always') { send(null); return; }
+  if (b) {
+    b.hidden = false;
+    b.disabled = false;
+    b.onclick = () => { if (!withdrawn) reportDialog(send); };
+    reportNote(url, null);
+    // (once the report is assembled the line says what it holds: until then it names the log whenever ue-crash-send-log may
+    // send one, so it never says less than the report sends)
+    crashPending.then((r) => { if (r && !withdrawn) reportNote(url, r.log); });
+  }
 }
 // One line under the error card's buttons (consent "ask" only): what the report holds (reportContext, crashJson) and the
-// endpoint's host, so the player sees what the click sends before it
-function reportNote(url) {
+// endpoint's host, so the player sees what is sent before opening the dialog
+// log: the stop's assembled log (crashLogFile; null: not yet), for whether a standard report names the game's log
+function reportNote(url, log) {
   const card = $('error');
-  if (!card || $('report-note')) return;
+  if (!card) return;
   let host = '';
   try { host = new URL(url).host; } catch (e) { return; }
-  const note = document.createElement('p');
-  note.id = 'report-note';
-  Object.assign(note.style, { margin: '8px 0 0', fontSize: '12px', color: 'var(--muted)' });
+  let note = $('report-note');
+  const added = !note;
+  if (added) {
+    note = document.createElement('p');
+    note.id = 'report-note';
+    Object.assign(note.style, { margin: '8px 0 0', fontSize: '12px', color: 'var(--muted)' });
+  }
+  // (the browser and account IDs go only with the player's tick in the send dialog, which the line says; the log once the
+  // report is assembled only when there is one)
+  const sendsLog = log ? !!(log.file && log.text) : crashSendsLog();
   // (through the page strings, T, as the card's other texts; {host} is the endpoint's)
-  note.textContent = T("Sends this to {host}: where the error happened and its call stack, the game's name and version, your browser's name and version, the web graphics tier, memory figures, the game files' checksums and random IDs for this report.").replace('{host}', () => host);
+  note.textContent = (crashDetail() === 'standard'
+    ? T("Sends this to {host}: the game's error report (where the error happened and its call stack, the game's name and version, its settings and memory figures, and, if you allow us to contact you, the ID the game keeps for this browser and your account ID if you signed in), your browser's name and version, the game files' checksums{log}.")
+      .replace('{log}', () => (sendsLog ? T(" and the game's log") : ''))
+    : T("Sends this to {host}: where the error happened and its call stack, the game's name and version, your browser's name and version, the web graphics tier, memory figures, the settings the page chose for this device (threading, sound, resolution, graphics tier), the game files' checksums and random IDs for this report.")).replace('{host}', () => host);
+  if (!added) return;
   card.appendChild(note);
   // (the button's description too, so a screen reader reads it with the button)
   const button = $('report');
   if (button) button.setAttribute('aria-describedby', 'report-note');
+}
+// The send dialog (consent "ask"), CrashReportClient's in the error card: "Show details" (the report as it leaves), a comment,
+// "Allow us to contact you" (off by default, and the dialog says so; with it ticked, an email address), Send and Don't send.
+// Built here rather than in index.html, so a project's own template without it gets it too; ue-crash-contact "0" leaves the
+// contact option out (CrashReportClient's bHideAllowToBeContactedOption). Its texts go through the page strings (T)
+function reportDialog(send) {
+  const card = $('error');
+  const button = $('report');
+  if (!card) return;
+  let dialog = $('report-dialog');
+  if (dialog) {
+    dialog.hidden = false;
+    if (button) button.hidden = true;
+    const title = $('report-dialog-title');
+    if (title && title.focus) title.focus();
+    return;
+  }
+  const el = (tag, props, style) => { const e = document.createElement(tag); Object.assign(e, props || {}); if (style) Object.assign(e.style, style); return e; };
+  const field = { width: '100%', boxSizing: 'border-box', font: 'inherit', fontSize: '14px', padding: '8px', marginTop: '4px', borderRadius: '6px',
+    border: '1px solid var(--line)', background: '#1b1b1b', color: 'var(--text)' };
+  const small = { margin: '4px 0 0', fontSize: '12px', color: 'var(--muted)' };
+  dialog = el('div', { id: 'report-dialog' }, { marginTop: '12px', paddingTop: '12px', borderTop: '1px solid var(--line)', textAlign: 'left' });
+  dialog.setAttribute('role', 'group');
+  dialog.setAttribute('aria-labelledby', 'report-dialog-title');
+  const title = el('strong', { id: 'report-dialog-title', textContent: T('Send an error report'), tabIndex: -1 }, { display: 'block', marginBottom: '8px', outline: 'none' });
+  // Show details: the report as Send would upload it now (the comment and contact as they are typed, after the mask)
+  const details = el('pre', { id: 'report-details', hidden: true });
+  const toggle = el('button', { id: 'report-details-toggle', type: 'button', textContent: T('Show details') });
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.setAttribute('aria-controls', 'report-details');
+  const commentLabel = el('label', { id: 'report-comment-label', htmlFor: 'report-comment', textContent: T('What were you doing when the game stopped? (optional)') }, { display: 'block', marginTop: '10px', fontSize: '14px' });
+  const comment = el('textarea', { id: 'report-comment', rows: 3, maxLength: COMMENT_LIMIT, value: '' }, { ...field, resize: 'vertical' });
+  comment.setAttribute('aria-describedby', 'report-comment-note');
+  const commentNote = el('p', { id: 'report-comment-note', textContent: T('Your comment is sent with the report. Do not include passwords or other personal information.') }, small);
+  const showContact = pageMeta('ue-crash-contact', '1') !== '0';
+  const contact = el('input', { id: 'report-contact', type: 'checkbox', checked: false }, { margin: '0 8px 0 0' });
+  contact.setAttribute('aria-describedby', 'report-contact-note');
+  const contactLabel = el('label', { id: 'report-contact-label', htmlFor: 'report-contact', textContent: T('Allow us to contact you about this report') });
+  const contactRow = el('div', { id: 'report-contact-row' }, { display: 'flex', alignItems: 'center', marginTop: '10px', fontSize: '14px' });
+  const contactNote = el('p', { id: 'report-contact-note', textContent: T('Off by default. Unless you tick this, the report has no way to contact you.') }, small);
+  const emailLabel = el('label', { id: 'report-email-label', htmlFor: 'report-email', textContent: T('Your email address'), hidden: true }, { display: 'none', marginTop: '8px', fontSize: '14px' });
+  const email = el('input', { id: 'report-email', type: 'email', autocomplete: 'email', maxLength: 254, value: '', hidden: true, disabled: true }, field);
+  const status = el('p', { id: 'report-status', textContent: '' }, { ...small, minHeight: '1em' });
+  status.setAttribute('aria-live', 'polite');
+  const sendButton = el('button', { id: 'report-send', type: 'button', className: 'primary', textContent: T('Send') });
+  const cancel = el('button', { id: 'report-cancel', type: 'button', textContent: T("Don't send") });
+  const actions = el('div', { className: 'row' }, { marginTop: '10px' });
+  const input = () => playerInput(comment.value, showContact && !!contact.checked, email.value);
+  const refresh = async () => {
+    if (details.hidden) return;
+    const prepared = await crashPending;
+    details.textContent = prepared ? reportPreview(prepared, playerContext(prepared, input())) : '';
+  };
+  toggle.onclick = () => {
+    details.hidden = !details.hidden;
+    toggle.textContent = T(details.hidden ? 'Show details' : 'Hide details');
+    toggle.setAttribute('aria-expanded', details.hidden ? 'false' : 'true');
+    return refresh();
+  };
+  comment.oninput = () => refresh();
+  email.oninput = () => { status.textContent = ''; return refresh(); };
+  contact.onchange = () => {
+    // the address is asked for only while the box is ticked, and is not kept when it is unticked
+    const on = !!contact.checked;
+    emailLabel.hidden = email.hidden = !on;
+    // (the label's style says block, which would show it in spite of hidden)
+    emailLabel.style.display = on ? 'block' : 'none';
+    email.disabled = !on;
+    if (!on) email.value = '';
+    status.textContent = '';
+    return refresh();
+  };
+  sendButton.onclick = async () => {
+    const player = input();
+    if (player.contactMissing) { status.textContent = T('Enter your email address, or untick "Allow us to contact you about this report".'); return false; }
+    // (the inputs Send took are locked until it is done, so the details and the boxes show what leaves)
+    sendButton.disabled = cancel.disabled = comment.disabled = contact.disabled = email.disabled = true;
+    status.textContent = T('Sending...');
+    const ok = await send({ comment: player.comment, allowContact: player.allowContact, contact: player.contact });
+    sendButton.disabled = cancel.disabled = comment.disabled = contact.disabled = false;
+    email.disabled = !contact.checked;
+    if (ok !== false) { dialog.hidden = true; status.textContent = ''; } else status.textContent = T('The report could not be sent. Try again.');
+    return ok;
+  };
+  cancel.onclick = () => {
+    // nothing leaves: the dialog closes and the card's button offers it again
+    dialog.hidden = true;
+    if (button) { button.hidden = false; if (button.focus) button.focus(); }
+    console.log('PAGE CRASH_REPORT dialog closed without sending');
+  };
+  dialog.appendChild(title);
+  dialog.appendChild(toggle);
+  dialog.appendChild(details);
+  dialog.appendChild(commentLabel);
+  dialog.appendChild(comment);
+  dialog.appendChild(commentNote);
+  if (showContact) {
+    contactRow.appendChild(contact);
+    contactRow.appendChild(contactLabel);
+    dialog.appendChild(contactRow);
+    dialog.appendChild(contactNote);
+    dialog.appendChild(emailLabel);
+    dialog.appendChild(email);
+  }
+  dialog.appendChild(status);
+  actions.appendChild(sendButton);
+  actions.appendChild(cancel);
+  dialog.appendChild(actions);
+  card.appendChild(dialog);
+  if (button) button.hidden = true;
+  console.log('PAGE CRASH_REPORT dialog opened' + (showContact ? ', contact off' : ', no contact option'));
+  if (title.focus) title.focus();
 }
 // The engine's ensures ('ue-ensure' {context}, WasmPlatformCrashContext.cpp): non-fatal reports, only with ue-crash-ensures 1
 // and consent always (the game goes on, so nobody is asked); the engine sends its first four distinct ones
@@ -740,8 +1504,10 @@ window.addEventListener('ue-ensure', (event) => {
   const url = crashUrl();
   const d = event.detail || {};
   if (!url || pageMeta('ue-crash-ensures', '0') !== '1' || pageMeta('ue-crash-consent', 'ask') !== 'always' || typeof d.context !== 'string') return;
-  const xml = cleanContext(pageFields(d.context, [['Wasm.ContextSource', 'engine'], ['Wasm.PageKind', 'ensure']]));
-  crashBuild(url, 'ensure', xml).then(crashPost)
+  // (no send dialog: no comment, bAllowToBeContacted false, and a standard ensure has no account ID)
+  const xml = withPlayer(leavingContext(pageFields(d.context, [['Wasm.ContextSource', 'engine'], ['Wasm.PageKind', 'ensure']]), false), null);
+  // (a standard ensure carries the log as it is then, when the browser lets the page read it while the game writes it)
+  crashLogFile().then((log) => crashBuild(url, 'ensure', xml, log)).then(crashPost)
     .catch((e) => console.log('PAGE CRASH_REPORT ensure failed, CrashGUID ' + crashGuid(xml) + ': ' + e));
 });
 // The end card. The engine says it is ending ('ue-exit' {code}, WasmPage at engine exit: QuitGame, the console's
@@ -753,6 +1519,8 @@ window.addEventListener('ue-ensure', (event) => {
 // "The game has ended."
 function gameEnded(code, doneLogged, message, question) {
   if (failed || coverState === 'ended') return;
+  // (the engine closed its log file as it exited: a later error card's log download takes no file written after this)
+  markEngineDone();
   message = String(message || '').trim().slice(0, 1000);
   if (code) { failKind('abort', 'The game ended with code ' + code + '.' + (message ? '\n\n' + message : '')); return; }
   coverTo('ended');
@@ -1010,6 +1778,7 @@ function recordGpuFallback(why, marker, extra) {
 window.ueOnWebGPUDeviceLost = (reason, message) => {
   const why = String(reason || 'unknown') + ': ' + String(message || '');
   console.log('PAGE DEVICE_LOST ' + why.slice(0, 300));
+  noteDeviceLost();   // before the reload: the reloaded start reads it if it gets no adapter
   // a lost device on the deferred or desktop renderer: this tab's next start takes the forward renderer, whether the page
   // reloads by itself (ue-device-lost reload) or the player reloads after the stop card (the default), so a reload does not
   // start the failing renderer again. A loss on forward records nothing, as before. The reload path deliberately keeps
@@ -1469,8 +2238,113 @@ window.addEventListener('keydown', (event) => {
   if (lifted && !failed && event.key === 'Tab' && !event.altKey && !event.ctrlKey && !event.metaKey) event.preventDefault();
 }, { capture: true });
 
+// The clipboard (UE-411653). The engine keeps its own clipboard text; the browser lets the page write the clipboard only in a
+// copy or cut event or inside a user activation, and read it only in a paste event. The engine numbers Slate's clipboard keys
+// (paste: Ctrl+V, Shift+Insert; copy and cut: Ctrl+C, Ctrl+X, Ctrl+Insert, Shift+Delete) and names each one to the page inside
+// the key's event ('ue-clipboard-key' {seq, kind}); with the in-process clipboard on it names none (Docs/PageContract.md).
+// - Paste: the page answers each paste key once, with its number: the paste event's text, or null when no paste event came in
+//   the key's task (Ctrl+V in Safari on a Mac). The engine holds the key until that answer; a late one is dropped.
+// - Copy, cut: the engine sends what Slate copied after the key ('ue-clipboard-copy' {seq, text}, null for nothing): the page
+//   raises a copy event (execCommand) and writes it with clipboardData.setData, or, where that is refused,
+//   navigator.clipboard.writeText. WebKit lets a page write only inside the key's own event, so there the copy key writes a
+//   ClipboardItem whose text is a promise that key's own 'ue-clipboard-copy' settles.
+// - Command+C/V on Apple devices is not mapped to Ctrl (a follow-up): Slate does not see Command on the web.
+// Lines: PAGE CLIPBOARD paste <chars> seq=<n>, PAGE CLIPBOARD paste none seq=<n>, PAGE CLIPBOARD copy <via> (no text is logged).
+const clipboard = (() => {
+  const ua = navigator.userAgent || '';
+  const webkit = /iPhone|iPad|iPod/.test(ua) || (/AppleWebKit\//.test(ua) && !/(Chrome|Chromium|Edg|OPR|Firefox)\//.test(ua));
+  const editable = (t) => !!t && (t.isContentEditable === true || /^(input|textarea|select)$/i.test(t.tagName || ''));
+  const answer = (seq, text) => {
+    const M = window.Module;
+    if (M && typeof M.ueClipboardAnswer === 'function') M.ueClipboardAnswer(seq, text);
+  };
+  // paste: the paste key whose paste event may still come in this task; items: WebKit's pending writes by copy key
+  const state = { paste: 0, items: new Map(), armed: null, webkit };
+  window.addEventListener('ue-clipboard-key', (event) => {
+    const seq = event.detail && event.detail.seq;
+    if (!(seq > 0)) return;
+    if (event.detail.kind === 'paste') {
+      state.paste = seq;
+      setTimeout(() => {
+        if (state.paste !== seq) return;
+        state.paste = 0;
+        answer(seq, null);
+        console.log('PAGE CLIPBOARD paste none seq=' + seq);
+      }, 0);
+    } else if (event.detail.kind === 'copy' && webkit && navigator.clipboard && typeof navigator.clipboard.write === 'function'
+      && typeof ClipboardItem === 'function') {
+      // a refused write falls back to the copy event or writeText with the key's text, whenever that text comes
+      let settle = null;
+      const text = new Promise((resolve, reject) => { settle = { resolve, reject, failed: false, text: null }; });
+      text.catch(() => {});
+      state.items.set(seq, settle);
+      const refused = () => {
+        settle.failed = true;
+        if (settle.text !== null) { state.items.delete(seq); writeCopy(seq, settle.text); }
+      };
+      try {
+        navigator.clipboard.write([new ClipboardItem({ 'text/plain': text })]).then(
+          () => { state.items.delete(seq); console.log('PAGE CLIPBOARD copy ClipboardItem seq=' + seq); }, refused);
+      } catch (e) {
+        state.items.delete(seq);
+      }
+    }
+  });
+  document.addEventListener('paste', (event) => {
+    // only a paste key's own paste event: another (the browser's menu) is not the engine's
+    const seq = state.paste;
+    if (!seq) return;
+    state.paste = 0;
+    const data = event.clipboardData;
+    const text = data && typeof data.getData === 'function' ? String(data.getData('text/plain') || '') : '';
+    // a field of the page's own (none in this template) keeps its paste
+    if (!editable(event.target)) event.preventDefault();
+    answer(seq, text);
+    console.log('PAGE CLIPBOARD paste ' + text.length + ' seq=' + seq);
+  }, { capture: true });
+  const onCopy = (event) => {
+    if (state.armed === null || !event.clipboardData) return;
+    event.clipboardData.setData('text/plain', state.armed);
+    event.preventDefault();
+    state.armed = null;
+  };
+  document.addEventListener('copy', onCopy, { capture: true });
+  document.addEventListener('cut', onCopy, { capture: true });
+  window.addEventListener('ue-clipboard-copy', (event) => {
+    const seq = (event.detail && event.detail.seq) || 0;
+    const value = event.detail ? event.detail.text : null;
+    const text = value === null || value === undefined ? null : String(value);
+    const item = state.items.get(seq);
+    if (item && !item.failed) {
+      if (text === null) { state.items.delete(seq); item.reject(new Error('the game copied nothing')); return; }
+      item.text = text;
+      item.resolve(new Blob([text], { type: 'text/plain' }));
+      return;
+    }
+    if (item) state.items.delete(seq);
+    if (text !== null) writeCopy(seq, text);
+  });
+  function writeCopy(seq, text) {
+    state.armed = text;
+    let raised = false;
+    try { raised = document.execCommand('copy') === true; } catch (e) { raised = false; }
+    const written = raised && state.armed === null;
+    state.armed = null;
+    if (written) { console.log('PAGE CLIPBOARD copy event seq=' + seq); return; }
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text).then(() => console.log('PAGE CLIPBOARD copy writeText seq=' + seq),
+        (e) => console.log('PAGE CLIPBOARD copy refused: ' + (e && e.name ? e.name : e)));
+    } else {
+      console.log('PAGE CLIPBOARD copy refused: no clipboard API');
+    }
+  }
+  return state;
+})();
+
 // The gesture a player's first click gives, for scripted checks (Runtime.evaluate with userGesture)
 window.uePage = {
+  // the page answers every paste key the engine names to it (the clipboard above): the engine holds a paste key until it does
+  clipboard: 1,
   gesture() {
     resumeAudio();
     $('canvas').focus();
@@ -1482,28 +2356,20 @@ window.uePage = {
 $('reload').addEventListener('click', () => location.reload());
 $('again').addEventListener('click', () => location.reload());
 $('log').addEventListener('click', async () => {
-  // UE's log lives in OPFS (Saved/Logs/<Project>.log, lowercased by the icase backend), unless Saved is in memory. A page that stopped before the game ran
-  // (an unsupported browser) has none: the file is then the card's message and the page's own log (index.html pageLog), with a
-  // line that says so instead of the storage error. The page's address goes without its query (it can carry ?args= and tokens).
-  // The engine names its file in globalThis.ueLogFile: <Project>_2.log when another tab of this site holds <Project>.log
-  const name = (window.ueLogFile || (pageMeta('ue-project') || 'game') + '.log').toLowerCase();
-  let game = '';
-  let why = '';
-  try {
-    const root = await navigator.storage.getDirectory();
-    const logs = await (await root.getDirectoryHandle('logs')).getFileHandle(name);
-    game = await (await logs.getFile()).text();
-  } catch (e) {
-    // No OPFS log: the game never started, or it did and keeps Saved in memory (?saved=memory, iOS), out of the page's reach
-    why = e && e.name === 'NotFoundError'
-      ? (engineRan ? 'The game\'s log is kept in memory in this browser (Saved is in memory: iOS, or ?saved=memory), so the page cannot read it.'
-        : 'The game did not start, so it wrote no log of its own.')
-      : 'The game\'s log could not be read (' + e + ').';
-  }
-  const text = [(document.title || name) + ', ' + new Date().toISOString() + ', ' + location.origin + location.pathname, navigator.userAgent, '',
-    'The game stopped: ' + $('error-text').textContent, '']
-    .concat(game ? ['== The game\'s log', game, ''] : [why, ''])
-    // (the page's lines masked: no command line, queries or token-like runs; a CrashGUID is kept)
+  // A page that stopped before the game ran (an unsupported browser) has no game log (readGameLog): the file is then the card's
+  // message and the page's own log (index.html pageLog), with a line that says so instead of the storage error. The page's
+  // address goes without its query (it can carry ?args= and tokens)
+  const { name, text: game, why, error } = await readGameLog();
+  if (error) console.log('PAGE LOG_DOWNLOAD no game log: ' + error);
+  // Every part of the file passes the page's line mask (redactLine), as the card's and the debug panel's lines do: its first
+  // line, the card's message and the game's log line by line, the page's log entry by entry (no command line, query, key=value
+  // secret or token-like run; paths and a CrashGUID are kept). The game's log file in OPFS is left as written (the unmasked log,
+  // for a developer). The mount points the game's log names are learnt first, so its plugin paths are kept as paths
+  learnMounts(game);
+  const mask = (t) => String(t).split('\n').map(redactLine).join('\n');
+  const text = [mask((document.title || name) + ', ' + new Date().toISOString() + ', ' + location.origin + location.pathname), navigator.userAgent, '',
+    'The game stopped: ' + mask($('error-text').textContent), '']
+    .concat(game ? ['== The game\'s log (masked; the file in this site\'s storage is unchanged)', mask(game), ''] : [why, ''])
     .concat(['== The page\'s log (seconds since the page opened)'], typeof pageLog !== 'undefined' ? pageLog.map(redactLine) : []).join('\n');
   const link = document.createElement('a');
   link.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
