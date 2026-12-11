@@ -88,7 +88,8 @@ window.ueCompat = (() => {
 
   // Linux and the Steam Deck: a message with the flags that give stock
   // Chrome a WebGPU adapter there, and the native build, which runs on Linux and the Deck through Proton without them. A page
-  // that hosts a download names it with <meta name="ue-native-build" content="<url>">
+  // that hosts a download names it with <meta name="ue-native-build" content="<url>"> (the text names it here; every can't-run
+  // card, this one included, also offers it as a link: wasm-play.js nativeBuildLink)
   const nativeBuild = document.querySelector('meta[name=ue-native-build]')?.content || '';
   // The compatibility policy is the project's (index.html <meta>, filled from project settings):
   // ue-min-cpus and ue-min-memory-gb (below them: a warning), ue-texture-formats (WebGPU features the cooked textures need;
@@ -381,7 +382,40 @@ window.ueCompat = (() => {
     return 'WebGPU has no GPU to use here. The browser\'s hardware acceleration may be off. ' + steps
       + ` If it is on, the GPU or its driver may be blocked by the browser${see}.`;
   }
-  // what the probe saw when there was no adapter ({ rendering, renderer }), else null: the card's headline (wasm-play.js)
+  // This page load is a reload of this tab's page (Navigation Timing; every browser with WebGPU has it). A browser that does not
+  // say counts as not a reload: the record may be a copy from the tab that opened this one, so it fails closed (the settings card)
+  function navigationIsReload() {
+    try {
+      const entry = typeof performance.getEntriesByType === 'function' ? performance.getEntriesByType('navigation')[0] : null;
+      return !!entry && entry.type === 'reload';
+    } catch (e) { return false; }
+  }
+  // This tab's lost graphics devices (wasm-play.js noteDeviceLost: { count, at } in sessionStorage, this tab only), else null.
+  // A first visit, a new tab or a tab that never lost its device has none
+  function deviceLostInTab() {
+    // (a tab opened from this one starts with a copy of its sessionStorage: only a reload is this tab's own history)
+    if (!navigationIsReload()) return null;
+    try {
+      const r = JSON.parse(sessionStorage.getItem(storageKey('deviceLost')) || 'null');
+      return r && Number(r.count) > 0 ? { count: Math.floor(Number(r.count)), at: Number(r.at) || 0 } : null;
+    } catch (e) { return null; }
+  }
+  // The card's text for no adapter after a lost device in this tab (UE-415108): the browser stopped giving the page a GPU, so
+  // the settings are not the cause and a reload does not help; a browser restart (Chrome keeps its block of the site until then)
+  // or, in WebKit, a new tab does
+  function noAdapterAfterLoss(b, lost) {
+    const times = lost.count > 1 ? ` (${lost.count} times)` : '';
+    // (Apple's WebKit only: a Safari-like user agent elsewhere is another browser)
+    const webkit = (b.name === 'Safari' && b.os === 'macOS') || b.os === 'iOS';
+    const app = webkit && b.name === 'Safari' && !/CriOS|FxiOS|EdgiOS|OPiOS|OPT\/|GSA\/|Ddg\//.test(navigator.userAgent || '') ? 'Safari' : 'the browser';
+    const again = webkit ? `Close this tab, or quit ${app}, and open the page again.`
+      : 'Restart the browser (close all of its windows) and open the page again.';
+    return `The browser stopped giving this page a GPU after repeated GPU failures: the graphics device was lost in this tab${times}, `
+      + 'and the browser now keeps the GPU from this site. Its hardware acceleration setting is not the cause, and reloading does not help. '
+      + again + ' If the GPU keeps failing, updating the GPU driver may help.';
+  }
+  // what the probe saw when there was no adapter ({ rendering, renderer, lost: this tab's lost devices after one }), else
+  // null: the card's headline (wasm-play.js)
   let noAdapterSeen = null;
 
   // The adapter, as the RHI asks for it (WebGPUDevice.cpp: high performance). Resolves to { message, adapter }; message is
@@ -409,6 +443,16 @@ window.ueCompat = (() => {
         // those switches, so only a stock browser shows this. Tested as switches on NVIDIA, not through the flags page or on AMD
         // (a GPU that fails with the flags already on gets the line for that too). kind: the card's headline says browser, as the
         // fix is the browser's settings (wasm-play.js fail)
+        // A start in a tab that lost its graphics device (UE-415108): Chrome blocks a site's WebGPU after repeated GPU failures
+        // (a device loss each, the second one in a short time), so the reload after the next loss gets no adapter, although
+        // hardware acceleration is on and WebGPU played moments ago. The card names that, not the settings advice below
+        const lost = deviceLostInTab();
+        if (lost) {
+          const before = browser().os === 'iOS' || browser().os === 'Android' ? { rendering: 'unknown', renderer: '' } : rendering();
+          console.log('WEB_COMPAT no adapter after a lost device in this tab (' + lost.count + '): rendering ' + before.rendering + (before.renderer ? ' (' + before.renderer + ')' : ''));
+          noAdapterSeen = { ...before, lost: lost.count };
+          return { message: noAdapterAfterLoss(browser(), lost), adapter: null, rendering: before.rendering, device_lost: lost.count };
+        }
         if (browser().os === 'Android') return { message: noAdapterAndroid(browser()), adapter: null };
         const seen = browser().os === 'iOS' ? { rendering: 'unknown', renderer: '' } : rendering();
         console.log('WEB_COMPAT no adapter: rendering ' + seen.rendering + (seen.renderer ? ' (' + seen.renderer + ')' : ''));
@@ -539,11 +583,17 @@ window.ueCompat = (() => {
   // on a device of its own while the game downloads, and is destroyed before the game asks for its device. ms is the fastest
   // sample per draw (benchMs); median_ms the median, for the logs; mpix_per_ms the throughput. The resolution pick maps ms to a
   // screen percentage (pickScreenPercentage)
-  // A timestamp span longer than the round's wall time (submit to onSubmittedWorkDone, plus staleMarginMs for Chrome's 0.1 ms
-  // rounding) cannot be the pass's own: on an Intel Arc A770 (Chrome and Edge, Dawn D3D12) the begin timestamp kept one value
-  // in every round while the end advanced, so the check read 15-29 s per draw and started a deferred-class GPU on forward
-  // (UE-411822). Such a round takes its wall time, as on an adapter without timestamp queries; timer says so ('wall (stale
-  // timestamps)'), and the page logs it once
+  // The stale begin timestamp (UE-411822, as the RHI's UE-413256): on an Intel Arc A770 (Chrome and Edge, Dawn D3D12) the
+  // begin-of-pass timestamp kept one value in every round (even across launches) while the end advanced, so begin to end read
+  // 15-29 s per draw. Each round therefore also opens with an empty compute pass (the anchor) that writes only its end
+  // timestamp, as the RHI's end-anchored timing does: a round's begin is stale when it is 0, earlier than the anchor's end in
+  // the same submission, no later than the round before's begin, or when begin to end is longer than the round's wall time
+  // (submit to onSubmittedWorkDone, plus staleMarginMs for Chrome's 0.1 ms rounding). Such a round is timed from the anchor's
+  // end to the pass's end (timer 'timestamp (end to end)'). Its wall time is the last resort, only where that span is not
+  // positive or is longer than the wall time too (timer 'wall (stale timestamps)'): the wall time adds the queue's and the
+  // browser's overhead (an A770 read 0.51-0.52 ms per draw by the wall time against 0.39 ms by timestamps, above the deferred
+  // class's 0.42), so such a reading stored on a timestamp-query adapter is checked again (checkVersion). The page logs a
+  // stale begin once
   const staleMarginMs = 1;
   const benchShader = `
     @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -581,46 +631,64 @@ window.ueCompat = (() => {
         const module = device.createShaderModule({ code: benchShader });
         const pipeline = await device.createRenderPipelineAsync({ layout: 'auto', vertex: { module, entryPoint: 'vs' },
           fragment: { module, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] }, primitive: { topology: 'triangle-list' } });
-        const querySet = timed ? device.createQuerySet({ type: 'timestamp', count: 2 }) : null;
-        const resolve = timed ? device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
-        const read = timed ? device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : null;
-        const samples = [];
-        let staleLogged = false, staleSamples = 0;
+        // timestamps: 0 the pass's begin, 1 its end, 2 the anchor's end
+        const querySet = timed ? device.createQuerySet({ type: 'timestamp', count: 3 }) : null;
+        const resolve = timed ? device.createBuffer({ size: 24, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
+        const read = timed ? device.createBuffer({ size: 24, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : null;
+        // (each sample's timer, so the result names the timer of the sample it reports)
+        const samples = [], timers = [];
+        let staleLogged = false, endSamples = 0, wallSamples = 0, lastBegin = null;
         // No long warm-up: data-center GPUs were at boost clocks during the check and a 400 ms warm-up only pushed one into
         // its power limit, about 10 % slower; round 0 below warms the pipeline
         const warmStart = performance.now();
         for (let round = 0; round < rounds + 1; round++) {
           const encoder = device.createCommandEncoder();
+          if (timed) encoder.beginComputePass({ timestampWrites: { querySet, endOfPassWriteIndex: 2 } }).end();
           const pass = encoder.beginRenderPass({ colorAttachments: [{ view: target.createView(), loadOp: 'clear', storeOp: 'store' }],
             ...(timed ? { timestampWrites: { querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } } : {}) });
           pass.setPipeline(pipeline);
           for (let d = 0; d < draws; d++) pass.draw(3);
           pass.end();
-          if (timed) { encoder.resolveQuerySet(querySet, 0, 2, resolve, 0); encoder.copyBufferToBuffer(resolve, 0, read, 0, 16); }
+          if (timed) { encoder.resolveQuerySet(querySet, 0, 3, resolve, 0); encoder.copyBufferToBuffer(resolve, 0, read, 0, 24); }
           const t0 = performance.now();
           device.queue.submit([encoder.finish()]);
           await device.queue.onSubmittedWorkDone();
           const wall = performance.now() - t0;
           let ms = wall;
+          let timer = timed ? 'timestamp' : 'wall';
           if (timed) {
             await read.mapAsync(GPUMapMode.READ);
-            const [begin, end] = new BigUint64Array(read.getMappedRange());
-            const span = Number(end - begin) / 1e6;
+            const [begin, end, anchor] = new BigUint64Array(read.getMappedRange());
             read.unmap();
-            if (span > wall + staleMarginMs) {
-              if (!staleLogged) console.warn(`GPU check: rejected the GPU timestamps (begin ${begin}, end ${end}: ${span.toFixed(2)} ms in ${wall.toFixed(2)} ms of wall time); timing by the wall time`);
+            const span = Number(end - begin) / 1e6;
+            const fromAnchor = Number(end - anchor) / 1e6;
+            const stale = begin === 0n || begin < anchor || (lastBegin !== null && begin <= lastBegin) || span > wall + staleMarginMs;
+            lastBegin = begin;
+            if (!stale) {
+              if (span > 0) ms = span;
+            } else {
+              const endToEnd = anchor > 0n && fromAnchor > 0 && fromAnchor <= wall + staleMarginMs;
+              if (!staleLogged) {
+                console.warn(`GPU check: the begin-of-pass timestamp is stale (begin ${begin}, end ${end}, anchor end ${anchor}: ${span.toFixed(2)} ms begin to end in ${wall.toFixed(2)} ms of wall time); `
+                  + (endToEnd ? 'timing from the end timestamps' : 'timing by the wall time'));
+              }
               staleLogged = true;
-              if (round > 0) staleSamples++;
-            } else if (span > 0) ms = span;
+              if (endToEnd) ms = fromAnchor;
+              timer = endToEnd ? 'timestamp (end to end)' : 'wall (stale timestamps)';
+              if (round > 0) endToEnd ? endSamples++ : wallSamples++;
+            }
           }
-          if (round > 0) samples.push(ms / draws); // round 0 is the first with timestamps
+          if (round > 0) { samples.push(ms / draws); timers.push(timer); } // round 0 is the first with timestamps
         }
         device.destroy();
-        samples.sort((x, y) => x - y);
         const ms = benchMs(samples);
+        // (with no reading, the timer says what the rounds used)
+        const timer = ms > 0 ? timers[samples.indexOf(ms)]
+          : wallSamples ? 'wall (stale timestamps)' : endSamples ? 'timestamp (end to end)' : timed ? 'timestamp' : 'wall';
+        samples.sort((x, y) => x - y);
         const median = samples[Math.floor(samples.length / 2)];
         return { ms: +ms.toFixed(3), median_ms: +median.toFixed(3), total_ms: Math.round(performance.now() - warmStart), mpix_per_ms: +(width * height / 1e6 / ms).toFixed(2),
-          timer: staleSamples ? 'wall (stale timestamps)' : timed ? 'timestamp' : 'wall', samples: samples.map(x => +x.toFixed(3)) };
+          timer, samples: samples.map(x => +x.toFixed(3)) };
       } catch (e) {
         return { error: String(e) };
       }
@@ -647,8 +715,9 @@ window.ueCompat = (() => {
     const sp = baseSp * Math.sqrt(budgetMs / (sceneFactor * bench.ms));
     let pick = resolutionSteps[0];
     for (const step of resolutionSteps) if (step <= sp) pick = step;
-    // (a check whose stale timestamps fell back to wall time still ran on a timestamp-query adapter: the floor applies to it too)
-    const floor = (timed ?? (bench.timer === 'timestamp' || bench.timer === 'wall (stale timestamps)')) ? resolutionSteps.find((s) => s >= timedFloor) : null;
+    // (a check whose stale timestamps were timed from the end timestamps or by the wall time still ran on a timestamp-query
+    // adapter: the floor applies to it too)
+    const floor = (timed ?? (!!bench.timer && bench.timer !== 'wall')) ? resolutionSteps.find((s) => s >= timedFloor) : null;
     return floor && timedFloor > 0 && floor > pick ? floor : pick;
   }
 
@@ -659,7 +728,8 @@ window.ueCompat = (() => {
   // the file is forward only, so this is a no-op there. One cook carries every tier the stage lists.
   // The pick: forward on phones and tablets (iPhone, iPad and Android user agents: no GPU check there), on GPUs below the GPU
   // check's class and without a timing; deferred on desktop-class GPUs (the desktop steps below); desktop only where the stage
-  // has SM5 (the project opted in), on a desktop-class GPU with subgroups, clip-distances and texture-formats-tier2. A tier
+  // has SM5 (the project opted in), on a desktop-class GPU with subgroups, clip-distances, texture-formats-tier2 and
+  // dual-source-blending. A tier
   // whose device requirements (wasm-tiers.json "requirements", tierShortfall) the adapter falls short of is not picked: the RHI
   // checks the same and would run forward. Medium is the only validated desktop level. Firefox has no
   // subgroups, so it never gets the desktop tier, and it starts forward until the deferred tier is validated there (a desktop
@@ -670,7 +740,12 @@ window.ueCompat = (() => {
   // shader-f16 is not needed. The WGSL shader format compiles every shader without 16-bit
   // types (ShaderFormatWGSL.cpp bEnable16bitTypes = false) and the RHI never requests it; Linux Chrome on an L4 or L40S offers no
   // shader-f16 and ran the SM5 tier with 0 WebGPU errors
-  const desktopFeatures = ['subgroups', 'clip-distances', 'texture-formats-tier2'];
+  // dual-source-blending: the desktop tier's shaders write a second blend source (@blend_src; DataDrivenPlatformInfo.ini
+  // bSupportsDualSourceBlending: thin translucency's transmittance and the diffuse-indirect composite), and each pipeline that
+  // blends with it fails to build on a device without the feature (the RHI only logs "-WebGPUSM5: the adapter has no
+  // dual-source-blending"; its tier check does not look at it). Without it the GPU gets the next tier at once instead of a
+  // desktop start whose failed pipelines skip draws and then reload the page on forward (UE-413644)
+  const desktopFeatures = ['subgroups', 'clip-distances', 'texture-formats-tier2', 'dual-source-blending'];
   // the check's ms per draw (medians, before the check read its fastest sample: on an idle GPU the two are close, e.g. the
   // RTX 3080's 0.359-0.36 in UE-411930): L40S 0.109 (cloud, 3 runs), L4 0.327-0.329 (cloud) and 0.354-0.403 (Windows Chrome). Desktop
   // Medium at 0.42 or less, just above the L4's slowest reading; slower GPUs stay forward. No High bucket: only Medium is validated
@@ -927,9 +1002,14 @@ window.ueCompat = (() => {
   // value. pick() describes the result for the loading screen's step
   let started = null;
   let picked = { source: 'none' };
-  // The stored check's version: 2 from UE-411822 on (gpuBench rejects stale timestamps; the record names its timer). A record
-  // without it, kept on an adapter with timestamp-query, was timed by unchecked timestamps, so it is checked once again
-  const checkVersion = 2;
+  // The stored check's version: 2 from UE-411822 on (gpuBench rejects stale timestamps; the record names its timer), 3 from its
+  // follow-up (a stale begin is timed from the end timestamps). On an adapter with timestamp-query two records are checked
+  // once again: one without a version, timed by unchecked timestamps (15-29 s per draw on an Intel Arc A770), and a version 2
+  // record timed 'wall (stale timestamps)', by the wall time, which read that GPU about 30 % slow (0.51 against 0.39 ms per
+  // draw) and kept it on forward. Other version 2 records were timed as now (begin to end, or the wall time on an adapter
+  // without timestamp-query) and stand
+  const checkVersion = 3;
+  const recheckStored = (stored) => !(stored.version >= 2) || (!(stored.version >= checkVersion) && stored.timer === 'wall (stale timestamps)');
   // Every pick names its tier in full, since the engine starts a tier by itself when the project targets it
   // (bTargetDesktopTier, bTargetMobileDeferredTier, WebGPUDevice.cpp): without -WebGPUNoSM5 a mobile pick on a two-tier stage
   // still ran SM5 (?tier=mobile logged "-WebGPUSM5: the desktop tier runs"). Forward: -WebGPUNoMobileDeferred -WebGPUNoSM5;
@@ -943,8 +1023,8 @@ window.ueCompat = (() => {
   // 28-38 MB and its heap in use 32-38 MB larger than with 2 workers, at the same frame rate and READY (at 8 CPUs the engine's
   // count is 4, at 4 CPUs it is 2 already).
   // On phones fewer threads also means fewer Workers, each with its own instance of the module (Lyra, iPhone emulation: 37 -> 23
-  // Workers, renderer memory in the match -377 MiB, READY 0.7 s sooner); the desktop pthread pool is still sized from the core
-  // count (WasmTargetRules.cs), so there the pool's Workers stay. Every start where the page passes a mobile tier's switches
+  // Workers, renderer memory in the match -377 MiB, READY 0.7 s sooner); on a desktop the build sizes the pthread pool from the
+  // core count (WasmTargetRules.cs), so the loader sets the pool for the cap's workers (capPool, below). Every start where the page passes a mobile tier's switches
   // carries the cap: its pick, a forward-only texture set, a GPU fallback, and a harness run (with ?tier=, or without it on a
   // stage where runningTier, the tier the RHI runs on this adapter, is a mobile one, as players do). The desktop pick keeps the
   // engine's count (also where the RHI then keeps it on ES3_1), as does a harness run without ?tier= where runningTier is the
@@ -1027,7 +1107,7 @@ window.ueCompat = (() => {
         console.log('WEB_TIER ' + JSON.stringify(picked));
         return (forced ? ['-WebScreenPercentage=' + forced] : []).concat(forwardArgs(), workerCap('forward'));
       }
-      if (query.get('harness') === '1' && query.get('gpucheck') !== '1' && !benchMode) {
+      if (ueHarnessRun && query.get('gpucheck') !== '1' && !benchMode) {
         if (forced) { picked = { source: 'forced', screen_percentage: forced }; return ['-WebScreenPercentage=' + forced].concat(await harnessTierArgs()); }
         return harnessTierArgs();
       }
@@ -1050,7 +1130,7 @@ window.ueCompat = (() => {
       if (!benchMode) { try { stored = JSON.parse(localStorage.getItem(storageKey('gpucheck')) || 'null'); } catch (e) { stored = null; } }
       const gpu = await probe();
       let fresh = null;
-      if (stored && stored.ms && !(stored.version >= checkVersion) && !gpu.message && gpu.adapter && gpu.adapter.features.includes('timestamp-query')) {
+      if (stored && stored.ms && recheckStored(stored) && !gpu.message && gpu.adapter && gpu.adapter.features.includes('timestamp-query')) {
         fresh = await gpuBench();
         // (the faster of the two readings is kept, as the recheck below keeps its faster one: a busy GPU reads slower)
         if (fresh && fresh.ms > 0 && fresh.ms <= stored.ms) {
@@ -1076,7 +1156,12 @@ window.ueCompat = (() => {
             tier = pickTier(gpu.adapter, ms, stage);
             // the resolution follows the faster reading too (the stored one was picked from the slower timing)
             keptSp = pickScreenPercentage(recheck) || keptSp;
-            try { localStorage.setItem(storageKey('gpucheck'), JSON.stringify({ ...stored, ms, screen_percentage: keptSp, at: Date.now() })); } catch (e) { /* private window */ }
+            // (the record names the reading it now holds: its timer and the current version. A reading without timestamps
+            // keeps the record's version and timer, so a record still due for its timestamp recheck stays due on an adapter
+            // with timestamp-query)
+            const timedReading = recheck.timer === 'timestamp' || recheck.timer === 'timestamp (end to end)';
+            const named = timedReading ? { version: checkVersion, timer: recheck.timer } : {};
+            try { localStorage.setItem(storageKey('gpucheck'), JSON.stringify({ ...stored, ms, screen_percentage: keptSp, at: Date.now(), ...named })); } catch (e) { /* private window */ }
           }
         }
         // with a resolution floor the start is picked again from the kept ms, so a start kept under the floor moves up
@@ -1151,6 +1236,7 @@ window.ueCompat = (() => {
       tests: Object.fromEntries(t.map(x => [x.id, x.pass])),
       adapter: gpu.adapter,
       ...(gpu.rendering ? { rendering: gpu.rendering } : {}),
+      ...(gpu.device_lost ? { device_lost: gpu.device_lost } : {}),
       gpu_bench: bench,
       screen_percentage: pickScreenPercentage(bench),
       warnings: warnings(gpu.adapter),
@@ -1171,8 +1257,9 @@ window.ueCompat = (() => {
   // The result: the engine switches (-nothreading, -nosound) and the pthread pool size for the game script's PTHREAD_POOL_SIZE
   // expression (WasmTargetRules.cs PthreadPoolSize reads globalThis.ueProfile.poolSize first): the class's pool override, else a
   // size only where the choice differs from what the expression assumes from the user agent and ?threads=1 (iOS 1, or 3 with
-  // ?threads=1; Android 24; desktop W+27): 1 single-threaded off iOS or on an iOS that refused ?threads=1 (2 with the audio
-  // thread), 3 on a threaded iOS without ?threads=1; else null (the expression decides)
+  // ?threads=1; Android 24; desktop W+27): 1 single-threaded off iOS or on an iOS that refused ?threads=1 (+1 with the audio
+  // thread, +1 with Saved on OPFS for the OPFS proxy thread: 2 off iOS by default, 1 with ?saved=memory), 1 + the audio thread +
+  // 1 on a single-threaded iOS with ?saved=opfs, 3 on a threaded iOS without ?threads=1; else null (the expression decides)
   const classDefaults = { ios: { threads: 'single', sound: '1' }, android: { threads: 'threaded', sound: '1' }, desktop: { threads: 'threaded', sound: '1' } };
   const appleTouchUa = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
   function deviceClass() {
@@ -1214,14 +1301,24 @@ window.ueCompat = (() => {
     // what the expression picks without the page: an iOS user agent gets 1, or 3 with ?threads=1 (its own test of the link)
     const exprIos = appleTouchUa();
     const exprThreads1 = /[?&]threads=1(?![^&])/.test(location.search);
-    // (a refused ?threads=1 is still in the link, where the expression would give its 3: the page gives the single-threaded pool)
+    // Saved on OPFS: WasmFS's OPFS backend starts a proxy pthread when the engine mounts Saved, so a single-threaded pool holds a
+    // Worker for it (without one the browser makes that Worker past the pool while the engine's start-up waits for it). The
+    // engine's rule (WasmStartup.cpp WasmStartup_SavedMode, on the user agent, not the device profile): ?saved=memory keeps
+    // Saved in memory, ?saved=opfs on OPFS, else memory on an iPhone or iPad and OPFS elsewhere. A threaded pool already holds it
+    // (?saved= counts where the page's diagnostic switches do, index.html ueDiagnostics, as the engine reads it)
+    const savedLink = ueDiagnostics ? query.get('saved') : null;
+    // (and memory where the browser refused OPFS: wasm-loader.js sets ueSavedInMemory before it asks for this)
+    const savedOnOpfs = window.ueSavedInMemory === true ? false : savedLink === 'memory' ? false : savedLink === 'opfs' ? true : !exprIos;
+    const singlePool = 1 + (audioThread ? 1 : 0) + (savedOnOpfs ? 1 : 0);
+    // (a refused ?threads=1 is still in the link, where the expression would give its 3: the page gives the single-threaded pool;
+    // the expression's iOS single-threaded pool, 1 + the audio thread, has none for the proxy, so ?saved=opfs there sizes it too)
     const pool = override > 0 ? override
-      : threads === 'single' ? (!exprIos ? 1 + (audioThread ? 1 : 0) : exprThreads1 ? 1 + (audioThread ? 1 : 0) : null)   // (the expression adds the audio thread's itself)
+      : threads === 'single' ? (!exprIos || exprThreads1 || savedOnOpfs ? singlePool : null)   // (the expression adds the audio thread's itself)
       : exprIos && !exprThreads1 ? 3 : null;
     const args = (threads === 'single' ? ['-nothreading'] : []).concat(!sound ? ['-nosound'] : audioThread ? ['-WebAudioThread']
       : threads === 'single' ? ['-NoWebAudioThread'] : []);
     const from = (link, name) => (link === '1' || link === '0' || link === 'force' ? '?' + name + '=' + link : 'setting');
-    return { class: cls, threads, sound, audioThread, pool, args, refused: iosRefused ? '?threads=1' : null,
+    return { class: cls, threads, sound, audioThread, savedOnOpfs, pool, args, refused: iosRefused ? '?threads=1' : null,
       why: { threads: iosRefused ? 'setting (?threads=1 refused on ios)' : from(linkThreads, 'threads'),
         sound: linkSound === '1' || linkSound === '0' ? '?sound=' + linkSound : liftedSound ? '?threads=' + linkThreads : audioThread && !soundAsked ? '?audiothread=1' : 'setting',
         pool: override > 0 ? 'setting' : pool === null ? 'build' : threads === 'single' ? 'single-threaded' : 'threaded',
@@ -1229,7 +1326,39 @@ window.ueCompat = (() => {
           ? { audioThread: window.ueProfile.audioThread && !audioThread ? (linkSound === '0' ? '?sound=0' : 'sound') : window.ueProfile.audioWhy } : {}) } };
   }
 
-  return { check, failed: () => failedId, fromDisk, probe, noAdapter: () => noAdapterSeen, report, warnings, browser, gpuBench, benchMs, pickScreenPercentage, startArgs, pick, pickTier, stageHas, runningTier, tierSwitches, asksUpperTier, dropTierSwitches, advice, policy, minAppleVersion, textureSet, hasTextureSets, deviceClass, threading };
+  // Whether Saved can live on OPFS here. The engine mounts Saved on OPFS unless the link or an iPhone or iPad says memory
+  // (WasmStartup.cpp WasmStartup_SavedMode), and a browser that refuses OPFS (a Safari private window rejects
+  // navigator.storage.getDirectory with UnknownError) stops the engine's OPFS thread mid start-up. Resolves { ok, why }:
+  // ok false when the engine would use OPFS and the browser refuses it, so the page keeps Saved in memory instead (the
+  // engine reads window.ueSavedInMemory). A check that does not settle within 3 s counts as ok (the engine's own try decides)
+  function opfs() {
+    const link = ueDiagnostics ? new URLSearchParams(location.search).get('saved') : null;
+    if (link === 'memory' || (link !== 'opfs' && appleTouchUa())) return Promise.resolve({ ok: true, why: 'saved in memory already' });
+    if (!navigator.storage || typeof navigator.storage.getDirectory !== 'function') return Promise.resolve({ ok: false, why: 'no navigator.storage.getDirectory' });
+    const wait = new Promise((resolve) => setTimeout(() => resolve({ ok: true, why: 'no answer in 3 s' }), 3000));
+    const ask = Promise.resolve().then(() => navigator.storage.getDirectory()).then(
+      () => ({ ok: true, why: '' }),
+      (e) => ({ ok: false, why: String((e && e.name) || e) + (e && e.message ? ': ' + e.message : '') }));
+    return Promise.race([ask, wait]);
+  }
+
+  // UE-414332: the pool for the mobile tiers' worker cap on a desktop. The build's expression (WasmTargetRules.cs
+  // PthreadPoolSize) sizes a desktop's pool from the cores, max(2, min(cores - 4, 12)) + 27, before the engine starts, and
+  // cannot see the page's -WebWorkerThreads=2: 39 Workers from 16 cores, each with its own instance of the module, for an engine
+  // that runs 2 workers. Given the cap the page hands the engine (its workers), this returns the expression's own value for
+  // that count, 29 for 2 ({ pool, rule }: rule is what the cores would give), where the expression would use its desktop rule
+  // and nothing set a pool (a project's ue-pool-desktop, a device profile's pool=N, the single-threaded pool, a page script's
+  // ueProfile.poolSize); else null (the pool stays)
+  const desktopPoolFixed = 27;   // the expression's fixed threads past the task-graph workers (page_smoke.mjs pins it)
+  function capPool(workers) {
+    let set = null;
+    try { set = (window.ueProfile || {}).poolSize; } catch (e) { return null; }
+    if (set || appleTouchUa() || /Android/.test(navigator.userAgent) || !(workers >= 1)) return null;
+    const rule = (n) => Math.max(2, Math.min(n, 12)) + desktopPoolFixed;
+    return { pool: rule(workers), rule: rule(navigator.hardwareConcurrency - 4) };
+  }
+
+  return { check, failed: () => failedId, fromDisk, probe, noAdapter: () => noAdapterSeen, report, warnings, browser, gpuBench, benchMs, pickScreenPercentage, startArgs, pick, pickTier, stageHas, runningTier, tierSwitches, asksUpperTier, dropTierSwitches, advice, policy, minAppleVersion, textureSet, hasTextureSets, deviceClass, threading, capPool, opfs };
 })();
 
 // ?bench=<kind>: a project that stages its own wasm-bench.js (the engine template has none) gets it loaded; the script sets
@@ -1272,4 +1401,4 @@ if (query.get('compat') === '1') {
 
 // Harness runs (?harness=1: run_page.py): the report once in the console, so every run records its browser and adapter
 // (after the start gate, wasm-gate.js, which a harness run passes unless its link names ?startgate=)
-if (query.get('harness') === '1') Promise.resolve(window.ueStartGate).then(() => window.ueCompat.report()).then(r => console.log('WEB_COMPAT ' + JSON.stringify(r)));
+if (ueHarnessRun) Promise.resolve(window.ueStartGate).then(() => window.ueCompat.report()).then(r => console.log('WEB_COMPAT ' + JSON.stringify(r)));

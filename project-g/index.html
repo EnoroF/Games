@@ -14,7 +14,8 @@
      Page settings (meta, filled by the template or a project's copy of it): ue-args (UE switches every load gets), ue-max-dpr
      (device pixels per CSS pixel, default 1), ue-touch-dpr (a touch screen's, default 2; 1 renders as before), ue-start
      (auto|click), ue-hint ("Esc=Menu;Tab=Controls": the key hint shown while playing, none by default), ue-gpucheck (1: the
-     first-visit GPU check picks a starting resolution), ue-native-build (a link for players whose browser cannot run the game),
+     first-visit GPU check picks a starting resolution), ue-native-build (an http or https link, a native build or a store
+     page, offered on every card that says the game cannot run in this browser, on this GPU or on this device),
      ue-start-gate (auto|tap|focus|off: wasm-gate.js). -->
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="default"><title>ProjectG</title><meta name="ue-project" content="Client"><meta name="ue-game" content="ClientOnline"><link rel="icon" href="data:,">
 <!-- The name under a home-screen icon on iOS. Installing the game (a progressive web app: Add to Home Screen, Install in
@@ -127,14 +128,17 @@
 <meta name="ue-shell" content="">
 <!-- Error reports (Docs/CrashReporting.md): an https endpoint (empty: none), when to send (ask|always), the upload format (json,
      the default: one JSON POST; crc: CrashReportClient's compressed upload, which the engine's crash pipeline takes) and whether the engine's
-     ensures are reported too (1, with consent always), whether an out-of-memory stop is reported (1; 0: never), and whether the
-     game's log and crash data go too (1; 0, the default: only the crash context and its call stack) -->
+     ensures are reported too (1, with consent always), whether an out-of-memory stop is reported (1; 0: never).
+     What a report holds (CrashReportDetail): minimal (the default, also a page without this meta), the allowlisted
+     fields only; standard, CrashReportClient's report (the context, its browser and account IDs only when the player allows
+     contact in the send dialog, and the game's log per the project's [CrashReportClient] bSendLogFile: send-log) -->
 <meta name="ue-crash-url" content="">
 <meta name="ue-crash-consent" content="ask">
 <meta name="ue-crash-format" content="json">
 <meta name="ue-crash-ensures" content="0">
 <meta name="ue-crash-oom" content="0">
-<meta name="ue-crash-log" content="0">
+<meta name="ue-crash-detail" content="minimal">
+<meta name="ue-crash-send-log" content="1">
 <!-- The memory recorder (?memory=1, wasm-memory.js): an https or same-origin endpoint that takes its JSON reports (empty: none) -->
 <meta name="ue-memory-report-url" content="">
 <script>
@@ -258,7 +262,7 @@ h1{margin:0 0 4px;font-size:22px}
 .sub{color:var(--muted);margin:0 0 16px}
 .row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
 button{font:inherit;padding:9px 18px;border-radius:6px;border:1px solid var(--line);background:#2a2a2a;color:var(--text);cursor:pointer}
-button.primary{background:var(--accent);border-color:var(--accent);color:#111;font-weight:600}
+button.primary,a.button.primary{background:var(--accent);border-color:var(--accent);color:#111;font-weight:600}
 button:disabled{opacity:.5;cursor:default}
 table{border-collapse:collapse;width:100%;margin-top:8px}
 /* An Android phone or tablet (html.android, the page shell): no page zoom, scroll, bounce or long-press menu; the cards keep
@@ -390,17 +394,28 @@ const androidAsked = new URLSearchParams(location.search).get('android');
 if ((androidAsked === '1' || (androidAsked !== '0' && /Android/.test(navigator.userAgent))) && document.documentElement.classList) {
   document.documentElement.classList.add('android');
 }
+const query = new URLSearchParams(location.search);
+const pageMeta = (name, fallback = '') => { const m = document.querySelector('meta[name="' + name + '"]'); return m ? m.content : fallback; };
+// The diagnostic switches of a link (?harness=1, ?saved=, ?swranges=) count only where a link may pass any argument
+// (ue-query-args all: UAT writes it in Development) or on the web harness's own runs (run_page.py sets
+// window.__ueHarnessRun before the page's scripts run). On a Test or Shipping page a link cannot take the cover, the start
+// click (ue-start=click), the start gate or the project's ue-shell script away, move Saved to memory, or swap the service
+// worker (ISEC-11867); the engine reads ?saved= by the same rule (WasmStartup.cpp)
+const ueDiagnostics = pageMeta('ue-query-args', 'safe') === 'all' || window.__ueHarnessRun === true;
+const ueHarnessRun = query.get('harness') === '1' && ueDiagnostics;
+{
+  const ignored = ueDiagnostics ? [] : ['harness', 'saved', 'swranges'].filter((k) => query.has(k));
+  if (ignored.length) console.log('PAGE SWITCHES ignored ?' + ignored.join(', ?') + ' (ue-query-args ' + pageMeta('ue-query-args', 'safe') + ')');
+}
 // The portrait card (#rotate) is off for a game built for portrait (ue-orientation any) and for the test harness
 {
-  const p = new URLSearchParams(location.search), m = document.querySelector('meta[name="ue-orientation"]');
-  if (p.get('orientation') === 'any' || p.get('harness') === '1' || (m && m.content === 'any')) document.documentElement.classList.add('any-orientation');
+  const m = document.querySelector('meta[name="ue-orientation"]');
+  if (query.get('orientation') === 'any' || ueHarnessRun || (m && m.content === 'any')) document.documentElement.classList.add('any-orientation');
 }
 for (const el of document.querySelectorAll('[data-i18n]')) el.textContent = T(el.textContent);
 const megabytes = (n) => (n / 1e6).toFixed(1);
 // The iOS browser's pinch gestures (gesturestart and friends) ignore touch-action on the page itself
 for (const type of ['gesturestart', 'gesturechange', 'gestureend']) document.addEventListener(type, (e) => e.preventDefault(), { passive: false });
-const query = new URLSearchParams(location.search);
-const pageMeta = (name, fallback = '') => { const m = document.querySelector('meta[name="' + name + '"]'); return m ? m.content : fallback; };
 // The page's own log: its last 1000 console lines (log, warn, error; 500 characters each, seconds since the page opened), which
 // the error card's "Download the log" adds after the game's log, or gives alone when the game stopped before it wrote one
 const pageLog = [];
@@ -459,7 +474,7 @@ for (const level of ['log', 'warn', 'error']) {
   }).observe({ type: 'resource', buffered: true });
 })();
 </script>
-<script src="wasm-loader.js?v=d933c1b9468bca59"></script>
+<script src="wasm-loader.js?v=4f603a39ffea38f7"></script>
 <script>
 // The page's default hooks: pointer lock for mouse look, taken on a click in the canvas (and within the cover's click in
 // ue-start=click). A game that installs its own Module.ueWebPage ({lock(), wanted}) keeps it.

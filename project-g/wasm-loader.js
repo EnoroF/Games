@@ -1,10 +1,13 @@
 // The loader: the manifest, the data cache, the command line, the game script. A classic script: its top-level names are shared
 // with the page's other scripts, which index.html loads in order (wasm-harness, wasm-compat, wasm-play, wasm-loader).
 
-// The service worker's URL: ?swranges=wait|net and the isolation fallback as its own query
+// The service worker's URL: ?swranges=wait|net and the isolation fallback as its own query. ?swranges= only takes wait or net,
+// and only where the page's diagnostic switches count (index.html ueDiagnostics): another URL is another worker script,
+// which replaces the running one for every tab of the scope
 function swUrl() {
   const p = new URLSearchParams();
-  if (query.get('swranges')) p.set('ranges', query.get('swranges'));
+  const ranges = ueDiagnostics ? query.get('swranges') : null;
+  if (ranges === 'wait' || ranges === 'net') p.set('ranges', ranges);
   if (pageMeta('ue-sw-isolation') === '1') p.set('isolate', '1');
   if (pageMeta('ue-sw-late-fill') === 'early') p.set('late', 'early');
   if (pageMeta('ue-sw-waves') === '1') p.set('waves', '1');
@@ -84,8 +87,10 @@ const POOL_BATCH = Math.max(1, Number(pageMeta('ue-pool-batch', '8')) || 8);
 console.log('LOADTIME origin ' + Math.round(performance.timeOrigin));
 
 // What a link's ?args= may pass (<meta name="ue-query-args">, setting QueryArgs; UAT writes all in Development,
-// safe in Test and Shipping). safe: a map under /Game/ and the page's own switches; the rest are dropped with a PAGE ARGS line
-const SAFE_QUERY_ARGS = [/^\/Game\/[A-Za-z0-9_\/.-]+$/, /^-culture=[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})*$/i,
+// safe in Test and Shipping). safe: a map under /Game/ and the page's own switches; the rest are dropped with a PAGE ARGS line.
+// A map path has no '-' or '.': the engine finds a switch anywhere in its command line, so /Game/-tracehost=... passed as a
+// map turned tracing on in a Test build (ISEC-11867)
+const SAFE_QUERY_ARGS = [/^\/Game\/[A-Za-z0-9_\/]+$/, /^-culture=[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})*$/i,
   /^-WebQualityPreset=(?:Low|Medium|High|Epic|Cinematic)$/i, /^-WebScreenPercentage=\d{2,3}$/i];
 function linkArgs(args) {
   const mode = pageMeta('ue-query-args', 'safe');
@@ -162,17 +167,102 @@ function stopLoads(why) {
   if (pageLoads) pageLoads.abort();
   const controller = navigator.serviceWorker && navigator.serviceWorker.controller;
   console.log('PAGE LOADS_STOPPED ' + why);
+  // once the kill switch turns the data cache off no message goes out: it would wake the worker, whose message handler opens
+  // the cache again
+  if (dataCacheOff) return;
   if (controller) controller.postMessage({ type: 'stop', why });
   // a page the data cache does not control yet (a first visit before its claim) counts as running there: it is told too, once
   // the worker is active
   else if (navigator.serviceWorker && navigator.serviceWorker.ready) {
-    navigator.serviceWorker.ready.then((r) => { if (r && r.active) r.active.postMessage({ type: 'stop', why }); }).catch(() => {});
+    navigator.serviceWorker.ready.then((r) => { if (r && r.active && !dataCacheOff) r.active.postMessage({ type: 'stop', why }); }).catch(() => {});
   }
 }
 window.addEventListener('ue-error', (event) => { const d = event.detail || {}; if (d.kind === 'page' && d.stop) stopLoads(d.stop); });
 // The host's kill switch for the data cache: wasm-cache.json is {"sw": "off"}
 async function swKilled() {
   try { const list = await (await fetch('wasm-cache.json', { cache: 'no-cache' })).json(); return !!(list && !Array.isArray(list) && list.sw === 'off'); } catch (e) { return false; }
+}
+// The kill switch turns the data cache off (turnOffDataCache): it unregisters the workers, then deletes this page's data cache,
+// sw.js CACHE, 'ue-data-v2:' + its scope, which is this page's folder. The worker deletes it itself only on a navigation it sees
+// and acts on (sw.js killSwitch), so a hard reload (the worker never sees it), a worker from before the kill switch or a worker
+// whose own fetch of wasm-cache.json fails leaves it. The page does it where it first reads the switch: the isolation fallback
+// below (a host without COOP/COEP: without the worker the page is not isolated, so the compat check stops every such visit) and
+// right after the page reads wasm-cache.json, before the texture-set stop. The GPU probe starts earlier, so the stop message of a
+// GPU card can reach the worker before the page knows the switch.
+// After the delete, a worker that is still alive could make the cache again (this tab's previous page's after a hard reload, another
+// open tab's): its queued stores, the prune after each stored file and the HTTP cache copy check 5 s after a visit's ready open
+// the cache by name. So the page first posts 'off' to the workers of its folder: a worker of this engine version then fails every
+// open of its cache for the rest of its life (sw.js turnOff, openStore), as its own kill switch does. A worker of an older
+// version ignores the message; it can make the cache again until its tabs close, and the next visit deletes it. Apart from that
+// one message, a page that turned the data cache off posts nothing more (stopLoads): an older worker's message handler opens
+// the cache.
+// A visit that stops before both (file://, an unsupported browser on a host that sends the isolation headers, no project, no
+// wasm-manifest.json) deletes nothing: none of those stops reads the cache or depends on the switch, and the next visit that
+// passes them deletes it.
+// The page waits for the turn-off at most SW_OFF_DELETE_MS, so a delete that never settles cannot hold it. The delete waits for
+// the unregisters (all at once) at most SW_OFF_UNREGISTER_MS: an unregister or a registration list that never settles (Chrome
+// holds unregister() while a visit is prerendered) does not keep the cache, and the delete still has the rest of the bound
+const SW_OFF_DELETE_MS = 2000;
+const SW_OFF_UNREGISTER_MS = 1000;
+let dataCacheOff = null;
+// The registration scope of the worker that controls this page, once a registration list showed it ('': not known). A worker's
+// script may sit outside its scope (Service-Worker-Allowed), so its script URL does not tell which folder it serves
+let controllerScope = '';
+function noteControllerScope(registrations) {
+  const controller = navigator.serviceWorker.controller;
+  const own = controller && registrations.find((r) => r.active === controller);
+  if (own) controllerScope = own.scope;
+}
+function turnOffDataCache() {
+  if (!dataCacheOff) {
+    dataCacheOff = (async () => {
+      // first the workers of this page's folder turn the data cache off themselves (sw.js 'off', handled before the worker opens
+      // its cache): one still alive, such as the previous page's after a hard reload, would otherwise make the cache again after
+      // the delete (its queued stores, the HTTP cache copy check after a ready). The controller is told at once, before the
+      // registration list that may never settle; a controller of a parent folder (whose own cache is another stage's) is not
+      const folder = new URL('.', location.href).href;
+      const told = new Set();
+      const tell = (w) => {
+        if (!w || told.has(w)) return;
+        told.add(w);
+        try { if (new URL('.', w.scriptURL).href === folder) w.postMessage({ type: 'off' }); } catch (e) { /* a worker that is gone */ }
+      };
+      tell(navigator.serviceWorker.controller);
+      const unregistered = (async () => {
+        // only this page's folder's: other games and apps on the origin keep their workers
+        const all = await navigator.serviceWorker.getRegistrations();
+        noteControllerScope(all);
+        const registrations = all.filter((r) => r.scope === folder);
+        for (const r of registrations) for (const w of [r.installing, r.waiting, r.active]) tell(w);
+        const results = await Promise.allSettled(registrations.map((registration) => registration.unregister()));
+        const failed = results.find((r) => r.status === 'rejected');
+        if (failed) console.log('PAGE SW_OFF: a worker could not be unregistered: ' + failed.reason);
+        return true;
+      })().catch((e) => { console.log('PAGE SW_OFF: the workers could not be unregistered: ' + e); return true; });
+      let timer = 0;
+      const settled = await Promise.race([unregistered, new Promise((resolve) => { timer = setTimeout(() => resolve(false), SW_OFF_UNREGISTER_MS); })]);
+      clearTimeout(timer);
+      if (!settled) console.log('PAGE SW_OFF: the workers were not unregistered in ' + SW_OFF_UNREGISTER_MS + ' ms; deleting the data cache anyway');
+      await deleteDataCache();
+    })();
+  }
+  return dataCacheOff;
+}
+function turnedOff(next) {
+  return new Promise((resolve) => {
+    const late = setTimeout(() => { console.log('PAGE SW_OFF: the data cache delete did not finish in ' + SW_OFF_DELETE_MS + ' ms; ' + next); resolve(); }, SW_OFF_DELETE_MS);
+    turnOffDataCache().then(() => { clearTimeout(late); resolve(); });
+  });
+}
+async function deleteDataCache() {
+  const name = 'ue-data-v2:' + new URL('.', location.href).pathname;
+  // (reading caches throws where the browser blocks storage, a SecurityError: that is a delete that failed, not a hang)
+  let store;
+  try { store = typeof caches === 'undefined' ? undefined : caches; } catch (e) { console.log('PAGE SW_OFF: the data cache ' + name + ' could not be deleted: ' + e); return; }
+  if (!store) { console.log('PAGE SW_OFF: no Cache API, so no data cache to delete'); return; }
+  const [result] = await Promise.allSettled([Promise.resolve().then(() => store.delete(name))]);
+  console.log('PAGE SW_OFF: ' + (result.status === 'rejected' ? 'the data cache ' + name + ' could not be deleted: ' + result.reason
+    : result.value ? 'deleted ' + name : 'no data cache ' + name + ' to delete'));
 }
 
 (async () => {
@@ -192,8 +282,15 @@ async function swKilled() {
   if (pageMeta('ue-sw-isolation') === '1' && !window.crossOriginIsolated && 'serviceWorker' in navigator && query.get('sw') !== '0') {
     let tried = false;
     try { tried = sessionStorage.getItem('ue.isolation.reload') === '1'; } catch (e) { tried = true; }
-    // a host that turned the worker off ({"sw":"off"}) gets no register-and-reload loop
-    if (!tried && await swKilled()) { tried = true; console.log('PAGE ISOLATION skipped: the data cache is off for this site'); }
+    // a host that turned the worker off ({"sw":"off"}) gets no register-and-reload loop, and the data cache goes here, before
+    // the compat check: without the worker this visit is not isolated, so that check stops it (also after an earlier try)
+    // (after an earlier try the read is bounded: that visit went straight to the compat check before, and a read that does not
+    // answer must not hold it; a read that does not answer in time counts as no switch)
+    if (await (tried ? Promise.race([swKilled(), new Promise((resolve) => setTimeout(() => resolve(false), SW_OFF_DELETE_MS))]) : swKilled())) {
+      tried = true;
+      console.log('PAGE ISOLATION skipped: the data cache is off for this site');
+      await turnedOff('going on');
+    }
     if (!tried) {
       try {
         const registration = await navigator.serviceWorker.register(swUrl());
@@ -230,6 +327,8 @@ async function swKilled() {
   ueSteps.set('gpu', 'active');
   ueSteps.set('settings', 'active');
   const gpuProbe = window.ueCompat && window.ueCompat.probe ? window.ueCompat.probe() : Promise.resolve({ message: null });
+  // whether Saved can be on OPFS (a private window can refuse it), answered before the game script starts
+  const opfsProbe = window.ueCompat && window.ueCompat.opfs ? window.ueCompat.opfs() : Promise.resolve({ ok: true, why: '' });
   gpuProbe.then((gpu) => {
     const a = gpu.adapter;
     const name = a ? [a.vendor, a.architecture, a.device || a.description].filter(Boolean).join(' ') : '';
@@ -308,6 +407,16 @@ async function swKilled() {
   // ue-audio-thread) gives sound one pthread of its own
   // (-WebAudioThread) instead of the game thread's mixer, which crackles and stops in long frames; ueProfile.audioThread then
   // holds whether it runs, and the link's iOS pool expression adds one for it
+  // OPFS refused (a private window): Saved goes in memory for this session (WasmStartup.cpp reads ueSavedInMemory), as with
+  // ?saved=memory, and the playing page says what that means instead of the engine stopping in its start-up. Applied just
+  // before the game script, so the downloads do not wait for the answer; a single-threaded pool sized with a Worker for the OPFS
+  // thread (threading() below, before the answer) is sized again then, without it
+  const savedInMemory = (opfs) => {
+    if (opfs.ok || window.ueSavedInMemory === true) return;
+    window.ueSavedInMemory = true;
+    console.log('PAGE SAVED memory: OPFS refused (' + opfs.why + ')');
+    toast(T("This browser won't let the game store files here (private browsing), so saved games, settings and the game's log are kept only until this tab closes."));
+  };
   const threading = window.ueCompat && window.ueCompat.threading ? window.ueCompat.threading() : null;
   if (threading) {
     defaults.push(...threading.args);
@@ -420,6 +529,11 @@ async function swKilled() {
     // a stage packaged before wasm-cache.json existed
   }
   if (!Array.isArray(files)) { swOff = !!(files && files.sw === 'off'); files = []; }   // {"sw": "off"}: the host's kill switch
+  // the kill switch turns the data cache off here, when this path has read wasm-cache.json, before the texture-set stop below can
+  // end the load (the isolation fallback has done it already when it read the switch). The GPU probe started earlier: a GPU card
+  // before this line has posted its stop message already on a controlled page; on an uncontrolled one the post waits for
+  // serviceWorker.ready and is dropped once the turn-off has started (stopLoads)
+  if (swOff && 'serviceWorker' in navigator) turnOffDataCache();
   // A stage with two texture sets (wasm-compat.js textureSet): the files tagged with a set ("set": "bc", "set": "astc", the
   // added set's below Content/Paks/ASTC/) are that set's; only the chosen set's go to the engine and the data cache, so the
   // engine mounts one set's containers and the other set's are never fetched. An adapter that fits no set stops here, before
@@ -474,13 +588,22 @@ async function swKilled() {
   let swScope = null;   // the data cache's scope: the module's URL in 'module-compiled' is resolved against it, as sw.js lists it
   if ('serviceWorker' in navigator) {
     if (query.get('sw') === '0' || swOff) {
-      // a page the worker still controls would keep reading through it: reload once it is gone
-      const controlled = !!navigator.serviceWorker.controller;
-      for (const registration of await navigator.serviceWorker.getRegistrations()) await registration.unregister();
+      // the kill switch's unregister and delete started where the page read it (turnOffDataCache); ?sw=0 only unregisters
+      // (only the worker of this page's folder: other games and apps on the origin keep theirs)
+      const folder = new URL('.', location.href).href;
+      const all = swOff ? [] : await navigator.serviceWorker.getRegistrations();
+      noteControllerScope(all);
+      // a page this folder's worker still controls would keep reading through it: reload once it is gone. A worker of another
+      // scope (a parent folder's), which is left registered, would control the reload too: no reload for it. A controller whose
+      // scope is not known (its registration already gone) counts as this folder's
+      const controlled = !!navigator.serviceWorker.controller && (!controllerScope || controllerScope === folder);
+      for (const registration of all) if (registration.scope === folder) await registration.unregister();
       let reloaded = false;
       try { reloaded = sessionStorage.getItem('ue.sw.unregistered') === '1'; } catch (e) { reloaded = true; }
       if (controlled && !reloaded) {
         try { sessionStorage.setItem('ue.sw.unregistered', '1'); } catch (e) { /* private window */ }
+        // the reload waits for the delete, at most SW_OFF_DELETE_MS; a load that goes on uncached does not wait for it
+        if (swOff) await turnedOff('reloading');
         location.reload();
         return;
       }
@@ -843,6 +966,18 @@ async function swKilled() {
     return;
   }
   for (const warning of window.ueCompat && window.ueCompat.warnings ? window.ueCompat.warnings(gpu.adapter) : []) console.log('WEB_COMPAT warning: ' + warning);
+  savedInMemory(await opfsProbe);
+  // (the pool the threading settings chose, not a page script's or a profile's own, is sized again without the OPFS thread's
+  // Worker; the game script reads it when it starts)
+  if (window.ueSavedInMemory === true && threading && threading.savedOnOpfs && threading.why.pool === 'single-threaded') {
+    try {
+      const again = window.ueCompat.threading();
+      if (window.ueProfile.poolSize === threading.pool) {
+        window.ueProfile.poolSize = again.pool || null;
+        console.log('PAGE THREADS pool ' + threading.pool + ' -> ' + (again.pool || "the build's") + ': Saved is in memory, no Worker for the OPFS thread');
+      }
+    } catch (e) { /* the pool stays */ }
+  }
   const script = document.createElement('script');
   // The game's script: <Game>.js (Development) or <Game>-Wasm-<Config>.js, as wasm-cache.json lists it
   // (by name, not the first .js there, which could be a worklet or worker script). <Game> is the game
@@ -921,6 +1056,17 @@ async function swKilled() {
     // wasm-bench.js already name, whatever their order (the engine reads the first -WebWorkerThreads=, in any case)
     const namesCount = (list) => Array.isArray(list) && list.some((a) => /^-WebWorkerThreads=/i.test(a));
     if (namesCount(window.Module.arguments) || namesCount(window.ueBench && window.ueBench.args)) picked = picked.filter((a) => !/^-WebWorkerThreads=/i.test(a));
+    // the pick's cap, where it stays, sizes a desktop's pthread pool for its workers (wasm-compat.js capPool, UE-414332): the
+    // build's rule counts the cores, before the engine starts
+    const cap = picked.find((a) => /^-WebWorkerThreads=\d+$/.test(a));
+    const capPool = cap && window.ueCompat && window.ueCompat.capPool ? window.ueCompat.capPool(Number(cap.split('=')[1])) : null;
+    if (capPool) {
+      try {
+        window.ueProfile = window.ueProfile || {};
+        window.ueProfile.poolSize = capPool.pool;
+        console.log(`PAGE THREADS pool ${capPool.pool} for ${cap} (the build's desktop rule: ${capPool.rule} at ${navigator.hardwareConcurrency} cores)`);
+      } catch (e) { console.log("PAGE THREADS the page's pool could not be set, the link's rule applies: " + e); }
+    }
     window.Module.arguments.push(...picked);
     if (window.ueBench && window.ueBench.args) window.Module.arguments.push(...outside(window.ueBench.args, 'wasm-bench.js'));   // a staged wasm-bench.js
     // The device wasm-prewarm.js made during the download, for the engine's WebGPU RHI to take (it checks the device has what
@@ -933,15 +1079,45 @@ async function swKilled() {
     // wasmMemory in INCOMING_MODULE_JS_API reads it (wasmMemory = Module["wasmMemory"]); one linked without it ignores it (with
     // ASSERTIONS it aborts), so any other glue gets none and makes its own memory, as before
     // (only wasm-profile.js's own profile has these members; a profile object a page script made has neither)
+    const takesMemory = scriptText !== null && /\bwasmMemory\s*=\s*Module\s*(?:\[\s*["']wasmMemory["']\s*\]|\.wasmMemory\b)/.test(scriptText);
     if (profile && Array.isArray(profile.memoryPages) && profile.memoryPages.length && typeof profile.applyMemory === 'function') {
-      const takes = scriptText !== null && /\bwasmMemory\s*=\s*Module\s*(?:\[\s*["']wasmMemory["']\s*\]|\.wasmMemory\b)/.test(scriptText);
-      if (!takes) console.log('PAGE PROFILE memory not applied: ' + (scriptText === null ? 'the page did not read the game script (?blob=0)' : 'this build does not take a page memory'));
+      if (!takesMemory) console.log('PAGE PROFILE memory not applied: ' + (scriptText === null ? 'the page did not read the game script (?blob=0)' : 'this build does not take a page memory'));
       else profile.applyMemory(window.Module, { lowered: pageMeta('ue-memory64') === 'lowered' });
+    } else if (profile && profile.name === 'ios' && takesMemory && typeof profile.applyLinkMemory === 'function') {
+      // An iPhone or iPad without a fixed memory: the link's own memory, made here before the glue starts its pthread pool, and
+      // retried with a lower maximum when the browser refuses it (wasm-profile.js applyLinkMemory, UE-413253). A glue whose
+      // memory the page cannot read makes its own, as before
+      const link = profile.linkMemory(scriptText);
+      if (!link) console.log("PAGE PROFILE the link's memory could not be read from the game script: the game makes its own");
+      else {
+        // (no memory once a code file differed: onMismatch has stopped the page, also during the wait below)
+        if (codeStopped) return;
+        let memory = profile.applyLinkMemory(window.Module, link);
+        if (!memory) {
+          // every size refused: once more after a moment, in which a page this tab ran before can let its memory go (UE-414268)
+          console.log('PAGE PROFILE memory refused at every size; trying again in 1.5 s');
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          if (codeStopped) return;
+          memory = profile.applyLinkMemory(window.Module, link);
+        }
+        if (!memory) {
+          // nothing smaller works: the out-of-memory card, before the glue starts Workers it could not run
+          const why = 'The game could not start: ' + String(profile.lastRefusal || 'RangeError: Out of memory');
+          console.log('PAGE PROFILE memory refused at every size: the game was not started');
+          if (typeof failKind === 'function') failKind('out-of-memory', why); else fail(why);
+          return;
+        }
+      }
     }
     if (profile && (profile.configured || profile.forced) && typeof profile.describe === 'function') {
       try { console.log(profile.describe()); } catch (e) { console.log('PAGE PROFILE ' + profile.name + ': its settings could not be printed: ' + e); }
     }
-    if (codeStopped) return;   // a code file differed while the script loaded (onMismatch has stopped the page)
+    if (codeStopped) {
+      // a code file differed while the script loaded (onMismatch has stopped the page): the game does not start, so a memory
+      // the page made for it is let go too
+      if (window.Module) { delete window.Module.wasmMemory; delete window.Module.uePageMemory; }
+      return;
+    }
     // (a start-up error's stack goes to the crash report, as a trap's does: crashNote, wasm-play.js)
     const startFailed = (e) => { if (e && e.stack) crashNote('start', String(e) + '\n' + e.stack); fail(String(e)); };
     try { createUEModule(window.Module).catch(startFailed); } catch (e) { startFailed(e); }
