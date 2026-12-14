@@ -340,6 +340,15 @@ td:first-child{white-space:nowrap;color:var(--accent);width:1%}
   transform: translateY(-50%);
 }
 
+/* Keep transferred bytes separate from game data loaded from disk or the network. */
+#progress-text[data-wire]::after {
+  content: attr(data-wire);
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+  opacity: 0.8;
+}
+
 #steps {
   display: none;
 }
@@ -437,7 +446,7 @@ for (const level of ['log', 'warn', 'error']) {
 <script src="wasm-gate.js"></script>
 <script src="wasm-compat.js"></script>
 <script src="wasm-prewarm.js"></script>
-<script src="wasm-play.js"></script>
+<script src="wasm-play.js?v=5ca9807c11884229"></script>
 <script>
 (() => {
   const worker = typeof document === 'undefined';
@@ -461,7 +470,8 @@ for (const level of ['log', 'warn', 'error']) {
     };
   }
 
-  new PerformanceObserver(list => {
+  if (typeof PerformanceObserver === 'undefined') return;
+  const observer = new PerformanceObserver(list => {
     let count = 0;
     for (const entry of list.getEntries()) {
       if (!entry.workerStart && entry.transferSize && entry.name.startsWith(root)) count += entry.encodedBodySize;
@@ -471,10 +481,136 @@ for (const level of ['log', 'warn', 'error']) {
     void self.clients.matchAll({ type: 'window' }).then(clients => {
       for (const client of clients) client.postMessage({ type: 'projectg-wire-bytes', bytes: count });
     });
-  }).observe({ type: 'resource', buffered: true });
+  });
+  try {
+    observer.observe({ type: 'resource', buffered: true });
+  } catch {
+    // Network totals are optional when the browser lacks Resource Timing support.
+    observer.disconnect();
+  }
+})();
+// UE can finish the first frame while its worker is still filling the content cache.
+window.projectGStartup = (() => {
+  const label = document.getElementById('progress-text');
+  const service = navigator.serviceWorker;
+  let files;
+  let resume;
+  let port;
+  let timer;
+  let lastBytes;
+  let finished = false;
+
+  // Resource Timing counts completed network responses. File progress also includes cache hits.
+  addEventListener('projectg-wire-progress', () => {
+    if (!finished) {
+      label.dataset.wire = projectGWireProgress.label;
+    }
+  });
+
+  function finish(status) {
+    if (finished) {
+      return;
+    }
+
+    finished = true;
+    clearTimeout(timer);
+    service.removeEventListener('controllerchange', check);
+    port.close();
+    delete label.dataset.wire;
+
+    if (status === 'ready') {
+      // An in-memory cache hit may produce no progress messages at all.
+      window.ueBootDownload.bytes = window.ueBootDownload.total;
+    } else if (status === 'uncached') {
+      toast('Some game files may load while you play.');
+    } else {
+      failQuiet('Could not finish loading game files. Check your connection and reload.');
+      return;
+    }
+
+    resume();
+  }
+
+  function extendTimeout() {
+    lastBytes = window.ueBootDownload.bytes;
+    clearTimeout(timer);
+    timer = setTimeout(() => finish('failed'), 60000);
+  }
+
+  // An older controller can still own this tab during an update. Ask its replacement as soon as it claims the page.
+  function check() {
+    port?.close();
+    clearTimeout(timer);
+    lastBytes = undefined;
+    const channel = new MessageChannel();
+    port = channel.port1;
+    port.onmessage = event => {
+      if (event.target !== port) {
+        return;
+      }
+
+      if (event.data === 'checking') {
+        extendTimeout();
+      } else {
+        finish(event.data);
+      }
+    };
+
+    // Workers from before this protocol ignore the message. Keep their original loading behavior.
+    timer = setTimeout(() => finish('uncached'), 5000);
+    try {
+      const selected = Array.from(files, ([url, entry]) => [url, entry.sha1]);
+      service.controller.postMessage({ type: 'projectg-wait-files', files: selected }, [channel.port2]);
+    } catch {
+      finish('uncached');
+    }
+  }
+
+  // Retain the progress line during level loading. Only advancing bytes extend the idle timeout.
+  function render() {
+    const boot = window.ueBootDownload;
+    if (!boot || finished || failed) {
+      return false;
+    }
+
+    if (lastBytes !== undefined && boot.bytes > lastBytes) {
+      extendTimeout();
+    }
+
+    if (!boot.bytes || boot.bytes >= boot.total) {
+      if (!resume) {
+        return false;
+      }
+
+      label.textContent = 'Checking game files...';
+    } else {
+      label.textContent = (boot.bytes / 1e6).toFixed(1) + ' / ' + (boot.total / 1e6).toFixed(1) + ' MB loaded';
+    }
+
+    progressBar(0.05 + 0.7 * boot.bytes / boot.total);
+    return true;
+  }
+
+  function waitForFiles(ready) {
+    if (finished || !window.ueBootDownload) {
+      return false;
+    }
+
+    if (!resume) {
+      resume = ready;
+      render();
+      service.addEventListener('controllerchange', check);
+      check();
+    }
+
+    return true;
+  }
+
+  // The loader adds the selected renderer's files to this map after its initial texture selection.
+  return { track(selected) { files = selected; }, render, waitForFiles };
 })();
 </script>
-<script src="wasm-loader.js?v=4f603a39ffea38f7"></script>
+<script src="wasm-loader.js?v=ee402625da8bc6bd"></script>
 <script>
 // The page's default hooks: pointer lock for mouse look, taken on a click in the canvas (and within the cover's click in
 // ue-start=click). A game that installs its own Module.ueWebPage ({lock(), wanted}) keeps it.

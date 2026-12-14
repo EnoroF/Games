@@ -27,7 +27,8 @@
     };
   }
 
-  new PerformanceObserver(list => {
+  if (typeof PerformanceObserver === 'undefined') return;
+  const observer = new PerformanceObserver(list => {
     let count = 0;
     for (const entry of list.getEntries()) {
       if (!entry.workerStart && entry.transferSize && entry.name.startsWith(root)) count += entry.encodedBodySize;
@@ -37,8 +38,77 @@
     void self.clients.matchAll({ type: 'window' }).then(clients => {
       for (const client of clients) client.postMessage({ type: 'projectg-wire-bytes', bytes: count });
     });
-  }).observe({ type: 'resource', buffered: true });
+  });
+  try {
+    observer.observe({ type: 'resource', buffered: true });
+  } catch {
+    // Network totals are optional when the browser lacks Resource Timing support.
+    observer.disconnect();
+  }
 })();
+// Join UE's existing loads and the cache writes that verify this page's selected files.
+async function checkStartupFile(page, manifest, [url, sha1]) {
+  const entry = manifest.get(url);
+  if (!entry || entry.sha1 !== sha1 || isLate(entry)) {
+    throw new Error('Unexpected startup file: ' + url);
+  }
+
+  // The running engine has already consumed the script and compiled the module.
+  if (isCode(url)) {
+    return true;
+  }
+
+  const key = url + '?v=' + entry.sha1;
+  if (stoppedPages.has(page)) {
+    throw new Error('Stopped loading: ' + url);
+  }
+
+  // A failed cache read stays on UE's network path for this worker's lifetime, even across reloads.
+  if (!failed.has(key) && (blobs.has(key) || pending.has(key) || cacheable(url, entry))) {
+    await fillIfRoom(page, url, entry);
+  }
+
+  if (broken.has(key) || mismatches.has(mismatchKey(key, entry.size))) {
+    throw new Error('Failed loading: ' + url);
+  }
+
+  // No storage space or an unreadable cache must not lock the player out.
+  const file = blobs.get(key);
+  if (failed.has(key) || !file || file.unstored) {
+    return false;
+  }
+
+  if (file.size !== entry.size) {
+    throw new Error('Incomplete startup file: ' + url);
+  }
+
+  return true;
+}
+
+self.addEventListener('message', event => {
+  if (event.data?.type !== 'projectg-wait-files' || !event.ports[0] || !inScope(event.source)) {
+    return;
+  }
+
+  const page = event.source.id;
+  const port = event.ports[0];
+  port.postMessage('checking');
+  event.waitUntil((async () => {
+    try {
+      const manifest = await manifestFor(page);
+      const results = await Promise.all(event.data.files.map(file => checkStartupFile(page, manifest, file)));
+      if (killed || stoppedPages.has(page)) {
+        throw new Error('Startup stopped');
+      }
+
+      port.postMessage(results.every(Boolean) ? 'ready' : 'uncached');
+    } catch (error) {
+      console.warn('Startup file check failed', error);
+      port.postMessage('failed');
+    }
+  })());
+});
+
 const SW_VERSION = 2;
 const CACHE = 'ue-data-v2:' + new URL(self.registration.scope).pathname;
 const OLD_CACHES = ['ue-data-v1'];

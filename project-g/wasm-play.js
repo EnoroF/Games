@@ -69,6 +69,7 @@ let download = 'none';   // 'active' while the counts hold the line, then 'over'
 let counted = false;
 let waiting = null;
 function progress(text, fraction, stage) {
+  if (window.projectGStartup?.render()) return;
   if (lifted || ready) return;   // the game is ready; later reports (a late file) leave the cover's last line alone
   if (stage === 'download' || stage === 'downloaded') {
     if (download === 'over') { progressBar(fraction); return; }
@@ -2021,6 +2022,7 @@ function gameReady() {
 }
 function readyNow() {
   if (ready || failed) return;
+  if (window.projectGStartup.waitForFiles(readyNow)) return;
   ready = true;
   coverTo('ready');
   if (siteTimer) clearInterval(siteTimer);
