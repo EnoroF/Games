@@ -1,7 +1,7 @@
 [
   {"url": "Client/Binaries/Wasm/ClientOnline-Wasm-Shipping.js", "size": 281741, "sha1": "56ff43bc92d3cf84abb82583b0645214b6f5eea9", "br": 0},
-  {"url": "Client/Binaries/Wasm/ClientOnline-Wasm-Shipping.wasm", "size": 120620873, "sha1": "12a74253bc3b1a142ceab779c38452260eda805c", "br": 0, "code": "e66c400fd0b579390cd3b30008b9b13945389a95"},
-  {"url": "Client/Content/Paks/ASTC/Client-Wasm_ASTC.pak", "size": 10661034, "sha1": "fe8c2fb4cf36be6deacacbcb280462002b900a2a", "br": 0, "set": "astc"},
+  {"url": "Client/Binaries/Wasm/ClientOnline-Wasm-Shipping.wasm", "size": 120621171, "sha1": "0d8bde22d9681890620f6f67747d670b335e513f", "br": 0, "code": "a7046698222f68afeaa35d16479161ad6adff8f7"},
+  {"url": "Client/Content/Paks/ASTC/Client-Wasm_ASTC.pak", "size": 10661030, "sha1": "9c513aae0b86e8c5fcf0ee10a1c52e5ee5b44b03", "br": 0, "set": "astc"},
   {"url": "Client/Content/Paks/ASTC/Client-Wasm_ASTC.ucas", "size": 100323072, "sha1": "db79ae20a2d94ba9817f4077a349b8d164b8f0e7", "br": 0, "set": "astc"},
   {"url": "Client/Content/Paks/ASTC/Client-Wasm_ASTC.utoc", "size": 2841641, "sha1": "fc10235895d54ad2f6c2d6205617c36ade50bc75", "br": 0, "set": "astc"},
   {"url": "Client/Content/Paks/Client-Wasm.pak", "size": 10661033, "sha1": "54802c7494c116993c5cd09bf8a3de360889b2b1", "br": 0, "set": "bc"},

@@ -1,5 +1,5 @@
 [
-  {"path": "/Client/Content/Paks/ASTC/Client-Wasm_ASTC.pak", "url": "Client/Content/Paks/ASTC/Client-Wasm_ASTC.pak", "size": 10661034, "sha1": "fe8c2fb4cf36be6deacacbcb280462002b900a2a", "set": "astc"},
+  {"path": "/Client/Content/Paks/ASTC/Client-Wasm_ASTC.pak", "url": "Client/Content/Paks/ASTC/Client-Wasm_ASTC.pak", "size": 10661030, "sha1": "9c513aae0b86e8c5fcf0ee10a1c52e5ee5b44b03", "set": "astc"},
   {"path": "/Client/Content/Paks/ASTC/Client-Wasm_ASTC.ucas", "url": "Client/Content/Paks/ASTC/Client-Wasm_ASTC.ucas", "size": 100323072, "sha1": "db79ae20a2d94ba9817f4077a349b8d164b8f0e7", "set": "astc"},
   {"path": "/Client/Content/Paks/ASTC/Client-Wasm_ASTC.utoc", "url": "Client/Content/Paks/ASTC/Client-Wasm_ASTC.utoc", "size": 2841641, "sha1": "fc10235895d54ad2f6c2d6205617c36ade50bc75", "set": "astc"},
   {"path": "/Client/Content/Paks/Client-Wasm.pak", "url": "Client/Content/Paks/Client-Wasm.pak", "size": 10661033, "sha1": "54802c7494c116993c5cd09bf8a3de360889b2b1", "set": "bc"},
