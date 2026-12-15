@@ -33,6 +33,7 @@ jobs:
             cp .github/pages/game-redirect.html "_site/$game/index.html"
           done
           find _site -type f -name '*.wasm.gz' -exec gunzip -- {} +
+          find _site/game/project-g/Client/Content/Paks -type f -name '*.ucas.gz' -exec gunzip -- {} +
       - name: Verify the ProjectG Pages archive
         shell: bash
         run: |
@@ -41,24 +42,30 @@ jobs:
           const fs = require('node:fs');
           const { pipeline } = require('node:stream/promises');
 
-          async function verifyWasm() {
+          async function verifyArchive() {
             const game = '_site/game/project-g';
-            const moduleUrl = 'Client/Binaries/Wasm/ClientOnline-Wasm-Shipping.wasm';
-            const wasm = `${game}/${moduleUrl}`;
             const cachePath = `${game}/wasm-cache.json`;
             const cache = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-            const entry = cache.find(file => file.url === moduleUrl);
-            const hash = createHash('sha1');
-            await pipeline(fs.createReadStream(wasm), hash);
-            if (!entry || entry.size !== fs.statSync(wasm).size || entry.sha1 !== hash.digest('hex')) {
-              throw new Error(`Restored Wasm does not match ${cachePath}`);
+            // Git stores compressed containers. The client reads the original files by byte range.
+            for (const url of [
+              'Client/Binaries/Wasm/ClientOnline-Wasm-Shipping.wasm',
+              'Client/Content/Paks/Client-Wasm.ucas',
+              'Client/Content/Paks/ASTC/Client-Wasm_ASTC.ucas',
+            ]) {
+              const path = `${game}/${url}`;
+              const entry = cache.find(file => file.url === url);
+              const hash = createHash('sha1');
+              await pipeline(fs.createReadStream(path), hash);
+              if (!entry || entry.size !== fs.statSync(path).size || entry.sha1 !== hash.digest('hex')) {
+                throw new Error(`Restored ${url} does not match ${cachePath}`);
+              }
             }
             if (cache.some(file => file.br)) {
               throw new Error(`Expected no Brotli sidecars in ${cachePath}`);
             }
           }
 
-          verifyWasm().catch(error => {
+          verifyArchive().catch(error => {
             console.error(error);
             process.exitCode = 1;
           });
