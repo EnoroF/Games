@@ -489,7 +489,7 @@ for (const level of ['log', 'warn', 'error']) {
     observer.disconnect();
   }
 })();
-// UE can finish the first frame while its worker is still filling the content cache.
+// Mobile loads content before engine startup. Other devices overlap it with the first frame.
 window.projectGStartup = (() => {
   const label = document.getElementById('progress-text');
   const service = navigator.serviceWorker;
@@ -502,6 +502,7 @@ window.projectGStartup = (() => {
   let shownBytes;
   let waitingForData = false;
   let finished = false;
+  let checkedCount = 0;
 
   // Resource Timing counts completed network responses. File progress also includes cache hits.
   addEventListener('projectg-wire-progress', () => {
@@ -524,7 +525,7 @@ window.projectGStartup = (() => {
 
     if (status === 'ready') {
       // An in-memory cache hit may produce no progress messages at all.
-      window.ueBootDownload.bytes = window.ueBootDownload.total;
+      if (checkedCount === files.size) window.ueBootDownload.bytes = window.ueBootDownload.total;
     } else if (status === 'uncached') {
       toast('Some game files may load while you play.');
     } else {
@@ -564,6 +565,7 @@ window.projectGStartup = (() => {
     timer = setTimeout(() => finish('uncached'), 5000);
     try {
       const selected = Array.from(files, ([url, entry]) => [url, entry.sha1]);
+      checkedCount = selected.length;
       service.controller.postMessage({ type: 'projectg-wait-files', files: selected }, [channel.port2]);
     } catch {
       finish('uncached');
@@ -613,6 +615,12 @@ window.projectGStartup = (() => {
   }
 
   function waitForFiles(ready) {
+    // The renderer can add shader files after the mobile content check.
+    if (finished && files.size > checkedCount && !failed) {
+      finished = false;
+      resume = undefined;
+    }
+
     if (finished || !window.ueBootDownload) {
       return false;
     }
@@ -627,11 +635,20 @@ window.projectGStartup = (() => {
     return true;
   }
 
+  // Let the worker finish the selected containers before the mobile heap grows.
+  async function beforeEngine() {
+    const profile = window.ueProfile?.name;
+    if (profile !== 'ios' && profile !== 'android') return;
+    await new Promise(resolve => {
+      if (!waitForFiles(resolve)) resolve();
+    });
+  }
+
   // The loader adds the selected renderer's files to this map after its initial texture selection.
-  return { track(selected) { files = selected; }, render, waitForFiles };
+  return { track(selected) { files = selected; }, render, waitForFiles, beforeEngine };
 })();
 </script>
-<script src="wasm-loader.js?v=d9d3f3bbd87d6c13"></script>
+<script src="wasm-loader.js?v=ff1d953152c4ddb6"></script>
 <script>
 // The page's default hooks: pointer lock for mouse look, taken on a click in the canvas (and within the cover's click in
 // ue-start=click). A game that installs its own Module.ueWebPage ({lock(), wanted}) keeps it.

@@ -1046,6 +1046,7 @@ async function deleteDataCache() {
   }
   script.onload = async () => {
     mark('script');
+    await window.projectGStartup.beforeEngine();
     ueSteps.set('engine', 'active');
     coverTo('engine');
     progress('Starting the engine...', 0.76);
