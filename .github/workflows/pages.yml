@@ -33,6 +33,14 @@ jobs:
             cp .github/pages/game-redirect.html "_site/$game/index.html"
           done
           find _site -type f -name '*.wasm.gz' -exec gunzip -- {} +
+          # Restore split containers before the existing gzip and manifest checks.
+          shopt -s nullglob globstar
+          for first in _site/game/project-g/Client/Content/Paks/**/*.ucas.gz.part000; do
+            archive="${first%.part000}"
+            parts=("$archive".part[0-9][0-9][0-9])
+            cat -- "${parts[@]}" > "$archive"
+            rm -- "${parts[@]}"
+          done
           find _site/game/project-g/Client/Content/Paks -type f -name '*.ucas.gz' -exec gunzip -- {} +
       - name: Verify the ProjectG Pages archive
         shell: bash
