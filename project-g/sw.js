@@ -46,6 +46,24 @@
     observer.disconnect();
   }
 })();
+// A range can take the fast network path while the full startup stream continues filling the cache.
+const PROJECTG_STREAM_IDLE_MS = 60000;
+
+function watchStartupStream(progress) {
+  let timer;
+  function checkIdle() {
+    if (progress.done) return;
+    const idle = performance.now() - (progress.lastByteAt ?? progress.started);
+    if (idle >= PROJECTG_STREAM_IDLE_MS) {
+      progress.stop();
+      return;
+    }
+    timer = setTimeout(checkIdle, PROJECTG_STREAM_IDLE_MS - idle);
+  }
+  timer = setTimeout(checkIdle, PROJECTG_STREAM_IDLE_MS);
+  return () => clearTimeout(timer);
+}
+
 // Join UE's existing loads and the cache writes that verify this page's selected files.
 async function checkStartupFile(page, manifest, [url, sha1]) {
   const entry = manifest.get(url);
@@ -2056,13 +2074,13 @@ function fill(url, entry, page) {
     arriving.set(key, progress);
     started(progress);
     const reader = response.body.getReader();
-    // a read that waited RANGE_WAIT_STALL_MS on this load with no byte arriving ends it: the load then fails as one that broke off
-    // (its file and every later read go to the network), with no second copy of its bytes in flight
+    // Late files retain UE's range timeout. Boot streams have an independent idle deadline.
     progress.stop = () => { progress.stalled = true; reader.cancel().catch(() => {}); };
+    const stopWatching = isLate(entry) ? null : watchStartupStream(progress);
     try {
       for (;;) {
         const { done, value } = await reader.read();
-        if (progress.stalled) throw new TypeError(`stalled: no byte for ${RANGE_WAIT_STALL_MS} ms`);
+        if (progress.stalled) throw new TypeError(`stalled: no byte for ${isLate(entry) ? RANGE_WAIT_STALL_MS : PROJECTG_STREAM_IDLE_MS} ms`);
         if (done) break;
         if (skipping && value.byteLength) {
           skipping = false;
@@ -2101,6 +2119,7 @@ function fill(url, entry, page) {
       // list (size or sha1) is not failed: its readers' reads error (moduleStream) or wait, and it is fetched once more below
       if (!stopped() && (progress.failed || (!hasher && entry.size && loaded !== entry.size))) failed.add(key);
       progress.done = true;
+      stopWatching?.();
       arriving.delete(key);
       notify();
     }
@@ -2519,8 +2538,8 @@ self.addEventListener('fetch', (event) => {
       }
       const answer = await partial(progress, entry, range, url, RANGES_TO_NETWORK ? RANGE_WAIT_STALL_MS : 0);
       if (answer === 'stalled') {
-        post({ type: 'log', text: `SW RANGE_STALL ${url.split('/').pop()} ${range}: its load brought no byte for ${RANGE_WAIT_STALL_MS} ms, ended; from the network` });
-        if (progress.stop) progress.stop();
+        post({ type: 'log', text: `SW RANGE_STALL ${url.split('/').pop()} ${range}: its load brought no byte for ${RANGE_WAIT_STALL_MS} ms; retrying range over network` });
+        if (isLate(entry) && progress.stop) progress.stop();
         return rangeNetwork(cache, key, url, range, entry, storing);
       }
       if (answer) return answer;

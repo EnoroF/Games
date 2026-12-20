@@ -498,11 +498,14 @@ window.projectGStartup = (() => {
   let port;
   let timer;
   let lastBytes;
+  let hintTimer;
+  let shownBytes;
+  let waitingForData = false;
   let finished = false;
 
   // Resource Timing counts completed network responses. File progress also includes cache hits.
   addEventListener('projectg-wire-progress', () => {
-    if (!finished) {
+    if (!finished && !waitingForData) {
       label.dataset.wire = projectGWireProgress.label;
     }
   });
@@ -514,6 +517,7 @@ window.projectGStartup = (() => {
 
     finished = true;
     clearTimeout(timer);
+    clearTimeout(hintTimer);
     service.removeEventListener('controllerchange', check);
     port.close();
     delete label.dataset.wire;
@@ -577,6 +581,23 @@ window.projectGStartup = (() => {
       extendTimeout();
     }
 
+    // Keep the byte counter visible even when the network is quiet during engine startup.
+    if (shownBytes !== boot.bytes) {
+      shownBytes = boot.bytes;
+      clearTimeout(hintTimer);
+      if (waitingForData) {
+        waitingForData = false;
+        label.dataset.wire = window.projectGWireProgress?.label || '';
+      }
+      if (boot.bytes > 0 && boot.bytes < boot.total) {
+        hintTimer = setTimeout(() => {
+          if (finished || failed || boot.bytes !== shownBytes || boot.bytes >= boot.total) return;
+          waitingForData = true;
+          label.dataset.wire = 'Waiting for data...';
+        }, 3000);
+      }
+    }
+
     if (!boot.bytes || boot.bytes >= boot.total) {
       if (!resume) {
         return false;
@@ -610,7 +631,7 @@ window.projectGStartup = (() => {
   return { track(selected) { files = selected; }, render, waitForFiles };
 })();
 </script>
-<script src="wasm-loader.js?v=ee402625da8bc6bd"></script>
+<script src="wasm-loader.js?v=d9d3f3bbd87d6c13"></script>
 <script>
 // The page's default hooks: pointer lock for mouse look, taken on a click in the canvas (and within the cover's click in
 // ue-start=click). A game that installs its own Module.ueWebPage ({lock(), wanted}) keeps it.
