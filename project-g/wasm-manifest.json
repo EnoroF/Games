@@ -1,8 +1,8 @@
 [
-  {"path": "/Client/Content/Paks/ASTC/Client-Wasm_ASTC.pak", "url": "Client/Content/Paks/ASTC/Client-Wasm_ASTC.pak", "size": 11222756, "sha1": "4e7a9a6650b49fa91b5e8f8edb1fb47dba93e5dd", "set": "astc"},
+  {"path": "/Client/Content/Paks/ASTC/Client-Wasm_ASTC.pak", "url": "Client/Content/Paks/ASTC/Client-Wasm_ASTC.pak", "size": 11221645, "sha1": "0c6da78120041cebb0661593e92edd01a3579376", "set": "astc"},
   {"path": "/Client/Content/Paks/ASTC/Client-Wasm_ASTC.ucas", "url": "Client/Content/Paks/ASTC/Client-Wasm_ASTC.ucas", "size": 160618400, "sha1": "342591fbc9e7c0630be961f1e632cac0329941de", "set": "astc"},
   {"path": "/Client/Content/Paks/ASTC/Client-Wasm_ASTC.utoc", "url": "Client/Content/Paks/ASTC/Client-Wasm_ASTC.utoc", "size": 4068280, "sha1": "15add3144cdbcd49b78ef762ba010e9ce299ede3", "set": "astc"},
-  {"path": "/Client/Content/Paks/Client-Wasm.pak", "url": "Client/Content/Paks/Client-Wasm.pak", "size": 11222753, "sha1": "c9a2a3d294f9558d53d7f3f111251cc8253df98d", "set": "bc"},
+  {"path": "/Client/Content/Paks/Client-Wasm.pak", "url": "Client/Content/Paks/Client-Wasm.pak", "size": 11221646, "sha1": "518100ceb0868a58104eb5ead82acd6e846db8aa", "set": "bc"},
   {"path": "/Client/Content/Paks/Client-Wasm.ucas", "url": "Client/Content/Paks/Client-Wasm.ucas", "size": 160083808, "sha1": "c99b847e895e98751a7641b35328fadac6f2f980", "set": "bc"},
   {"path": "/Client/Content/Paks/Client-Wasm.utoc", "url": "Client/Content/Paks/Client-Wasm.utoc", "size": 4068184, "sha1": "93fd4116ccb36430a03d7b369f07f55a00489a02", "set": "bc"},
   {"path": "/Client/Content/Paks/global.ucas", "url": "Client/Content/Paks/global.ucas", "size": 16, "sha1": "e129f27c5103bc5cc44bcdf0a15e160d445066ff"},
